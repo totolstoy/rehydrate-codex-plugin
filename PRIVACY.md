@@ -8,10 +8,11 @@ inactive before compaction unless the user explicitly invokes `$rehydrate:rehydr
 hook injects the complete skill after each compaction so its policy remains available throughout the
 new context window.
 
-Version `0.4.2` includes a local, read-only Python 3.10+ helper for progressive transcript queries. The
+The plugin includes a local, read-only Python 3.10+ helper for progressive transcript queries. The
 helper makes no network requests, writes no files, creates no index database, and uses no third-party
-Python packages. The skill locates the current helper through Codex's structured installed-plugin
-listing instead of using a cached path from an older task.
+Python packages. Every `outline` page avoids building the full action graph, including deep backward
+pagination. The skill locates the current helper through Codex's structured installed-plugin listing
+instead of using a cached path from an older task.
 
 ## Data used
 
@@ -22,13 +23,14 @@ persisted transcript: user messages, visible assistant messages and commentary, 
 calls and their results, commands, patches, file changes, tests, failures, rollbacks, and incomplete
 work.
 
-Initial recovery first selects the final meaningful work segment before the latest compaction. It
-uses the latest genuine user request or correction as an anchor and includes only the visible
-assistant messages and observable actions needed to recover the immediate intent, latest verified
-state, unresolved work, and next step. Synthesized compact summaries, hook, skill, and environment
-wrappers, lifecycle telemetry, empty records, hidden record types, and nested `replacement_history`
-are excluded from that segment. This tail check supplements the relevant whole-session chronology;
-it does not replace it.
+Initial recovery uses the native compacted summary and retained recent turns already present in
+Codex's context. It does not query the transcript merely to retrieve those requests again. The Agent
+reads older whole-session chronology only when a missing referent, correction, constraint, decision,
+failure, or state could materially change the next action. A recent meaningful segment that is
+relevant but insufficient to establish the governing request, decisions, dependencies, or state is
+also a reason to continue farther backward. Any selected final meaningful pre-compaction segment
+excludes synthesized compact summaries, hook, skill, and environment wrappers, lifecycle telemetry,
+empty records, hidden record types, and nested `replacement_history`.
 
 These targeted reads may occur during initial recovery, while handling a later user request, or
 during active execution when prior evidence could materially change the next action. Rehydrate does

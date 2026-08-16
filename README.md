@@ -2,11 +2,12 @@
 
 [![Validate](https://github.com/totolstoy/rehydrate-codex-plugin/actions/workflows/validate.yml/badge.svg)](https://github.com/totolstoy/rehydrate-codex-plugin/actions/workflows/validate.yml)
 
-Current release: `0.4.3`.
+Current release: `0.4.4`.
 
-Rehydrate helps Codex continue a task accurately after context compaction. It selectively traces
-relevant history across the whole session, from the user's initial goal through later discussion,
-corrections, and observable assistant work.
+Rehydrate helps Codex continue a task accurately after context compaction. Codex's compacted context
+already carries the native summary and retained recent turns, so Rehydrate first lets the Agent
+establish the current task trajectory from that context without querying recent requests again. It
+selectively traces older history only when an earlier detail could change the next action.
 
 It combines a compact `SessionStart` activation hook with a reusable skill. `SessionStart` runs only
 after context compaction and injects the complete bundled skill instructions without exposing their
@@ -52,7 +53,7 @@ Download the ZIP attached to a GitHub release, extract it, and add the extracted
 local marketplace:
 
 ```bash
-codex plugin marketplace add /absolute/path/to/rehydrate-codex-plugin-0.4.3
+codex plugin marketplace add /absolute/path/to/rehydrate-codex-plugin-0.4.4
 codex plugin add rehydrate@rehydrate-marketplace
 ```
 
@@ -64,14 +65,14 @@ On Windows, use the absolute extracted directory path in the first command.
 - After context compaction, the `SessionStart(source=compact)` hook injects the complete bundled
   Rehydrate instructions into the new context. It does not depend on another user turn or expose
   the skill's installation path.
-- Before reconstructing the whole task trajectory, Rehydrate checks the final meaningful
-  pre-compaction work segment. It anchors that segment at the latest genuine user message before the
-  compaction boundary and follows visible assistant commentary and observable calls and results to
-  the boundary, excluding generated summaries, hook and environment wrappers, lifecycle telemetry,
-  empty records, and nested `replacement_history`.
-- Rehydrate starts with the native compacted summary, then follows the relevant chronology from the
-  initial user goal through later revisions and multi-turn decisions. It is not limited to the last
-  segment before compaction, and the immediate tail does not replace whole-session recovery.
+- Rehydrate first uses the native compacted summary and retained recent turns to identify the active
+  goal, corrections, constraints, target, verified state, unresolved work, and next step. It does not
+  query the transcript merely to fetch those requests again.
+- If the most recent meaningful segment is relevant but insufficient to establish the governing
+  request, decisions, dependencies, or state, the Agent continues farther backward. It does the same
+  when exact earlier evidence could change the next action, recovering only the relevant chronology
+  from the initial goal through later revisions and multi-turn decisions. `has_more` alone does not
+  trigger another page.
 - It prioritizes observable assistant execution details and distinguishes planned, attempted,
   executed, verified, failed, rolled-back, and incomplete work.
 - It first builds a bounded structural index, selects exact `turn_id`, line, `call_id`, or async-handle
@@ -91,7 +92,7 @@ On Windows, use the absolute extracted directory path in the first command.
 - An unexpected failure must return control to the model before a retry or workaround. The Agent is
   instructed not to pre-author automatic recovery inside the same code-mode script unless the
   negative branch is an expected probe with a predefined interpretation and next step.
-- Later requests are interpreted against that session-wide chronology. Additional transcript reads
+- Later requests are interpreted against current and recovered chronology. Older transcript reads
   remain targeted and occur only when they can materially improve understanding or prevent repeated
   work.
 - Users can still invoke `$rehydrate:rehydrate` manually at any time.
@@ -123,6 +124,11 @@ The query stages are:
 3. `search` finds bounded action-chain candidates using literal term intersections.
 4. `show` expands selected records together with their call/result and async continuation chain.
 
+There is no automatic first history query. The Agent first evaluates the native summary and retained
+recent turns. If older context is needed, it starts a bounded `outline` page and follows
+`next_before_line` only while earlier evidence remains material. Every `outline` page uses a lightweight
+structural scan that avoids building the complete action graph, including deep backward pagination.
+
 Version `0.4.3` fixes the query invocation as one immutable launcher plus one positional subcommand:
 
 ```text
@@ -133,6 +139,10 @@ The Agent constructs that helper path once from the single installed, enabled Re
 keeps it unchanged for every query. `outline`, `slice`, `search`, and `show` are positional
 subcommands of `query_session.py`, not separate `outline_session.py`, `slice_session.py`,
 `search_session.py`, or `show_session.py` files.
+
+Each helper invocation should receive at least a 30-second execution yield. If execution returns a
+running/yielded handle or interim blank output, the Agent continues that handle to terminal status;
+it never discards `session_id` or interprets nonterminal blank output as an empty query result.
 
 The CLI help exposes each output control's default, minimum, and cap from the same definitions used
 by the parser:
@@ -145,8 +155,8 @@ by the parser:
 | `show` | 8 / 1..12 | 1000 / 80..2000 |
 
 Values above a cap are capped instead of failing the recovery query. Values below a minimum and
-non-integers remain invalid. The Agent still starts with defaults and narrows by semantic anchors;
-automatic capping does not relax the 16,000-byte response ceiling.
+non-integers remain invalid. The Agent starts each query stage with defaults and narrows by semantic
+anchors. Automatic capping does not relax the 16,000-byte response ceiling.
 
 `turn_id` associates a user's request with its assistant work, `call_id` pairs immediate calls and
 results, and an opaque `cell_id` plus numeric `session_id` follows a yielded command through waits or
@@ -161,13 +171,13 @@ status, never the echoed query body or handles found inside it.
 
 Page sizes and preview lengths are output controls, not limits on how far back Rehydrate can reason.
 Flags such as `has_more`, `needs_refinement`, `input_incomplete`, `output_limited`, and
-`excerpt_truncated` require another page or a narrower anchor when they affect the conclusion. The
-Agent starts each stage with the helper defaults and must narrow by compaction window, turn, operation,
-target, call, handle, and error intersection; it must not explore with maximum page or preview values
-or fix truncation by requesting a larger broad dump. A larger local excerpt is appropriate only after
-one exact record has been selected and its default excerpt is insufficient. Each response is capped
-at 16,000 encoded bytes; when byte trimming removes page units, the helper still returns an exclusive
-continuation cursor so omitted candidates remain reachable.
+`excerpt_truncated` require another page or a narrower anchor only when they affect the conclusion.
+The Agent decides whether older evidence is materially needed before each page and narrows by
+compaction window, turn, operation, target, call, handle, and error intersection. It must not explore
+with maximum page or preview values or fix truncation by requesting a larger broad dump. A larger local
+excerpt is appropriate only after one exact record has been selected and its default excerpt is
+insufficient. Each response is capped at 16,000 encoded bytes; when byte trimming removes page units,
+the helper still returns an exclusive continuation cursor so omitted candidates remain reachable.
 
 For `search`, `--before-line` and `--after-line` are fixed semantic evidence bounds. Action-chain
 pagination is separate: repeat those bounds and pass `next_cursor_before_line` back as
@@ -180,14 +190,15 @@ across `275` lines and was truncated; flattening safe-looking tool outputs could
 `5.2 MB`. On the same
 roughly 11,000-record session, the complete user-message and compaction outline was only `73` entries
 and about `8.7 KB` before pagination. The helper keeps candidate output bounded and expands only the
-selected evidence.
+selected evidence. All `outline` pages scan only outline candidates without building the full action
+graph, so deep backward pagination remains responsive.
 
 ### Why 0.4.3 uses SessionStart only
 
 The complete compact-injected skill remains in the active model context until the next compaction.
 At that boundary, Codex replaces the context and `SessionStart(source=compact)` injects the current
 skill again. A per-tool hook is therefore not needed to keep Rehydrate active. The compact hook also
-emits `<rehydrate-runtime version="0.4.3" />` solely as a diagnostic identifier for the injected
+emits `<rehydrate-runtime version="0.4.4" />` solely as a diagnostic identifier for the injected
 version; no runtime handler consumes it.
 
 The unreleased `0.4.0` local experiment added a Bash `PostToolUse` reminder. Unified exec supplied
@@ -291,17 +302,15 @@ wrapper was refreshed. No assistant message, tool or function call/result, or re
 retained verbatim in `replacement_history`; observable assistant work was represented only through
 the lossy native summary.
 
-There was no fixed "keep the latest N messages" count. This is why Rehydrate searches the relevant
-chronology across the whole session and gives extra attention to observable assistant action records:
-the native context preserved the user's discussion well in this sample, while exact commands,
-patches, test evidence, failures, and intermediate progress were the details most likely to be lost.
-Internal transcript fields and selection behavior may change in later Codex versions.
+There was no fixed "keep the latest N messages" count. Rehydrate therefore lets the Agent decide
+whether the retained context is sufficient before searching older chronology. The native context
+preserved the user's discussion well in this sample, while exact commands, patches, test evidence,
+failures, and intermediate progress were the details most likely to be lost. Internal transcript
+fields and selection behavior may change in later Codex versions.
 
-Version `0.4.1` additionally checks the final meaningful pre-compaction work segment before the
-whole-session pass. This is a logical turn segment, not the last raw JSONL record: it begins at the
-latest genuine user message before the compaction boundary and includes the visible commentary and
-paired observable actions that followed. The check recovers immediate state without allowing the
-tail to replace the initial goal, later corrections, or other relevant history.
+When needed, Rehydrate checks the final meaningful pre-compaction work segment as a logical turn
+segment, not the last raw JSONL record. It begins at the latest genuine user message before the
+compaction boundary and includes the visible commentary and paired observable actions that followed.
 
 Version `0.4.2` keeps that semantic scope but changes how evidence enters working context. It pages a
 safe structural outline, expands selected turns and action chains, and reports incomplete or
@@ -323,7 +332,7 @@ After every update:
 3. Confirm that the hook is enabled and trusted.
 4. Start a new task before testing post-compaction activation.
 
-Version `0.4.3` does not change `hooks.json`; an already trusted `SessionStart` declaration may reuse
+Version `0.4.4` does not change `hooks.json`; an already trusted `SessionStart` declaration may reuse
 its existing trust without showing a new prompt. The App restart and new task are still required for
 reliable plugin and skill cache pickup.
 

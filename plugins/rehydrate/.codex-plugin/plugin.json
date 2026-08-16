@@ -1,6 +1,6 @@
 {
   "name": "rehydrate",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "description": "Lets Codex recover and recheck session-wide continuity during execution.",
   "author": {
     "name": "totolstoy",
@@ -19,7 +19,7 @@
   "interface": {
     "displayName": "Rehydrate",
     "shortDescription": "Recover and recheck context during active work.",
-    "longDescription": "Rehydrate activates after context compaction, builds a bounded structural history index, and expands only selected user turns, call/result pairs, and async continuations. It recovers the final meaningful pre-compaction segment and whole-session trajectory, and requires matching earlier evidence before the first retry or workaround after a material failure.",
+    "longDescription": "Rehydrate activates after context compaction and uses the native summary plus retained recent turns to establish the current task trajectory. The Agent builds a bounded structural history index only when older context is needed, using lightweight outline pages and targeted evidence expansion. It also requires matching earlier evidence before the first retry or workaround after a material failure.",
     "developerName": "totolstoy",
     "category": "Productivity",
     "websiteURL": "https://github.com/totolstoy/rehydrate-codex-plugin",
@@ -31,7 +31,7 @@
       "Failure-aware retry recovery"
     ],
     "defaultPrompt": [
-      "Use $rehydrate:rehydrate to recover context with a bounded structural index and targeted evidence expansion.",
+      "Use $rehydrate:rehydrate to understand the current task, then query older evidence only when needed.",
       "Recover the session details needed to continue without repeating or contradicting prior work."
     ]
   }

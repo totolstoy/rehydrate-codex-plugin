@@ -237,6 +237,67 @@ class QuerySessionTests(unittest.TestCase):
                     self.assertIn(f"minimum: {minimum}", compact_help)
                     self.assertIn(f"cap: {maximum}", compact_help)
                 self.assertIn("values above the cap are capped", compact_help)
+                if command == "outline":
+                    self.assertNotIn("--recent-requests", compact_help)
+
+    def test_outline_uses_lightweight_loader_and_filters_injected_wrappers(self):
+        records = []
+        for index in range(35):
+            records.extend(
+                [
+                    call(f"probe-call-{index}", "exec", "irrelevant work", "turn-work"),
+                    result(
+                        f"probe-call-{index}",
+                        '{"exit_code":0,"output":"ok"}',
+                        "turn-work",
+                    ),
+                ]
+            )
+        records.extend(
+            [
+                {"type": "compacted", "payload": {"message": "summary"}},
+                {"type": "event_msg", "payload": {"type": "context_compacted"}},
+            ]
+        )
+        for index in range(5):
+            records.extend(
+                [
+                    message("user", f"request-{index}", f"turn-request-{index}"),
+                    event("user", f"request-{index}"),
+                ]
+            )
+        records.extend(
+            [
+                message("user", "<skill>injected wrapper</skill>", "turn-wrapper-skill"),
+                message(
+                    "user",
+                    "<recommended_plugins>injected wrapper</recommended_plugins>",
+                    "turn-wrapper-plugins",
+                ),
+            ]
+        )
+        transcript = self.write_transcript("recent-probe.jsonl", records)
+        payload, output = self.run_query_on(
+            transcript,
+            "outline",
+            "--direction",
+            "backward",
+            "--limit",
+            "2",
+        )
+        self.assertEqual(payload["safe_records"], 6)
+        self.assertTrue(payload["has_more"])
+        self.assertEqual(
+            [item["excerpt"] for item in payload["items"] if item["kind"] == "user"],
+            ["request-3", "request-4"],
+        )
+        self.assertEqual(
+            payload["next_before_line"],
+            payload["items"][0]["line"],
+        )
+        self.assertTrue(all(item["window"] == 1 for item in payload["items"]))
+        self.assertNotIn("irrelevant work", output)
+        self.assertNotIn("injected wrapper", output)
 
     def test_output_controls_cap_high_values_but_reject_low_or_non_integer_values(self):
         def excerpts(value):

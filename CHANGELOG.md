@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented in this file.
 
+## Unreleased
+
+## 0.4.4 - 2026-08-10
+
+- Use the native compacted summary and retained recent turns without querying them again; let the Agent
+  continue backward when the most recent meaningful segment is relevant but insufficient.
+- Make every `outline` page use a lightweight structural scan, and require running/yielded queries to
+  continue to terminal status so interim blank output cannot masquerade as an empty result.
+
 ## 0.4.3 - 2026-08-08
 
 - Fix the Agent-facing query contract to use one immutable `scripts/query_session.py` launcher with

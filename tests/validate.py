@@ -28,9 +28,9 @@ def load_frontmatter(path: Path):
 manifest = load_json(PLUGIN / ".codex-plugin" / "plugin.json")
 assert manifest["name"] == "rehydrate"
 assert re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", manifest["version"])
-assert manifest["version"] == "0.4.3"
+assert manifest["version"] == "0.4.4"
 release_version = manifest["version"].split("+", 1)[0]
-assert release_version == "0.4.3"
+assert release_version == "0.4.4"
 assert manifest["license"] == "MIT"
 assert manifest["skills"] == "./skills/"
 assert manifest["repository"].startswith("https://github.com/")
@@ -56,6 +56,10 @@ for phrase in (
     "whole-session trajectory",
     "bounded structural index",
     "targeted evidence expansion",
+    "native compacted summary",
+    "retained recent turns",
+    "agent judges exact earlier context necessary",
+    "most recent meaningful segment is insufficient",
     "during execution",
     "before the first retry or workaround",
 ):
@@ -156,6 +160,15 @@ for phrase in (
     "exclusive upper bound",
     "do not self-match",
     "history-query calls and their echoed output",
+    "do not query the transcript merely to retrieve those recent requests again",
+    "30-second yield",
+    "follow its `session_id` or handle to terminal status",
+    "never treat interim blank output as empty",
+    "lightweight scan that does not build the full action graph",
+    "older continuation pages",
+    "let the agent decide whether earlier history is needed",
+    "most recent meaningful segment is relevant but insufficient",
+    "do not continue solely because `has_more` is true",
 ):
     assert phrase in skill_lower, f"Missing skill contract: {phrase}"
 
@@ -165,8 +178,8 @@ agent_meta = yaml.safe_load(
 interface = agent_meta["interface"]
 assert 25 <= len(interface["short_description"]) <= 64
 assert "$rehydrate:rehydrate" in interface["default_prompt"]
-assert "bounded structural index" in interface["default_prompt"]
-assert "targeted evidence expansion" in interface["default_prompt"]
+assert "understand the current task" in interface["default_prompt"]
+assert "query older evidence only when needed" in interface["default_prompt"]
 assert agent_meta["policy"]["allow_implicit_invocation"] is False
 
 hooks = load_json(PLUGIN / "hooks" / "hooks.json")
@@ -211,12 +224,15 @@ for phrase in (
     "next_cursor_before_line",
     "QUERY_COMMANDS",
     "OUTPUT_CONTROL_CONTRACTS",
+    "load_outline",
     "values above the cap are capped",
     "not separate *_session.py files",
 ):
     assert phrase in query_text, f"Query helper missing contract: {phrase}"
 assert "requests." not in query_text
 assert "urllib" not in query_text
+assert "--recent-requests" not in query_text
+assert "RECENT_REQUEST_LIMIT_CONTRACT" not in query_text
 
 required_fallback_phrases = (
     "entire session",
@@ -224,7 +240,19 @@ required_fallback_phrases = (
     "latest top-level compacted record",
     "latest substantive, genuine user request or correction",
     "paired observable calls and results",
-    "tail supplements rather than replaces whole-session recovery",
+    "native compacted summary and retained recent turns",
+    "do not query those recent requests again",
+    "most recent meaningful segment is relevant but insufficient",
+    "only when current context lacks exact tail evidence",
+    "at least a 30-second execution yield",
+    "running/yielded handle",
+    "continue that handle to terminal status",
+    "never discard session_id",
+    "nonterminal blank output",
+    "outline pages use a lightweight scan without the full action graph",
+    "older continuation pages",
+    "do not page merely because has_more is true",
+    "let the Agent decide whether earlier evidence is still needed",
     "observable assistant actions",
     "planned, attempted, executed, and verified",
     "never inspect hidden reasoning",
@@ -252,7 +280,7 @@ required_fallback_phrases = (
     "exclusive cutoff",
     "cell_id/session_id",
     "echoed output",
-    "start with the helper defaults",
+    "start query stages with the helper defaults",
     "do not raise page or preview limits for initial exploration",
     "next_cursor_before_line",
     "--cursor-before-line",
@@ -264,7 +292,7 @@ for script in ("rehydrate-on-compact.sh", "rehydrate-on-compact.ps1"):
     script_text = script_path.read_text(encoding="utf-8")
     assert "$rehydrate:rehydrate" in script_text
     assert "<name>rehydrate:rehydrate</name>" in script_text
-    assert '<rehydrate-runtime version="0.4.3" />' in script_text
+    assert '<rehydrate-runtime version="0.4.4" />' in script_text
     assert "<skill-load-fallback>" in script_text
     for phrase in required_fallback_phrases:
         assert phrase.lower() in script_text.lower(), f"Missing fallback contract in {script}: {phrase}"
@@ -289,8 +317,9 @@ hook_result = subprocess.run(
     env=hook_env,
 )
 hook_output = hook_result.stdout
+hook_output_search = re.sub(r"\s+", " ", hook_output)
 assert "<rehydrate-trigger>" in hook_output
-assert '<rehydrate-runtime version="0.4.3" />' in hook_output
+assert '<rehydrate-runtime version="0.4.4" />' in hook_output
 assert "<skill>" in hook_output
 assert "<name>rehydrate:rehydrate</name>" in hook_output
 assert skill_text in hook_output
@@ -298,7 +327,7 @@ assert "final meaningful work segment" in hook_output
 assert "Before the first retry or workaround" in hook_output
 assert "progressive query ladder" in hook_output
 assert "scripts/query_session.py" in hook_output
-assert "fixed record count or time window" in hook_output
+assert "fixed record count or time window" in hook_output_search
 assert "complete skill body is embedded below and is already loaded" in hook_output
 assert "Do not open or resolve a cached SKILL.md locator" in hook_output
 assert "PostToolUse" not in hook_output
@@ -349,11 +378,27 @@ readme_search = re.sub(r"\s+", " ", readme)
 changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
 assert f"rehydrate-codex-plugin-{release_version}" in readme
 assert f"## {release_version} -" in changelog
+assert "## Unreleased" in changelog
+assert "native compacted summary and retained recent turns" in changelog
+assert "most recent meaningful segment is relevant but insufficient" in changelog
+assert "lightweight structural scan" in changelog
+assert "continue to terminal status" in changelog
 for phrase in (
-    "Current release: `0.4.3`.",
+    "Current release: `0.4.4`.",
     "final meaningful pre-compaction work segment",
     "latest genuine user message before the compaction boundary",
-    "immediate tail does not replace whole-session recovery",
+    "native compacted summary and retained recent turns",
+    "without querying recent requests again",
+    "There is no automatic first history query",
+    "Every `outline` page uses a lightweight",
+    "30-second execution yield",
+    "running/yielded handle",
+    "never discards `session_id`",
+    "nonterminal blank output",
+    "has_more",
+    "Agent decides",
+    "most recent meaningful segment is relevant but insufficient",
+    "older evidence",
     "Progressive history queries",
     "scripts/query_session.py",
     "codex plugin list --json",
@@ -389,6 +434,8 @@ for phrase in (
     "codex plugin marketplace remove rehydrate-marketplace",
 ):
     assert phrase in readme_search, f"README missing documented behavior: {phrase}"
+
+assert "--recent-requests" not in readme
 
 for stale_phrase in (
     "approve its `SessionStart` and `PostToolUse`",

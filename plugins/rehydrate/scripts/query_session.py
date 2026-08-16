@@ -74,6 +74,8 @@ WRAPPER_PREFIXES = (
     "<plugins_instructions",
     "<rehydrate-trigger",
     "<rehydrate-runtime",
+    "<skill>",
+    "<recommended_plugins>",
     "<skills_instructions",
 )
 MAX_OUTPUT_BYTES = 16_000
@@ -1236,6 +1238,104 @@ def load_session(path: Path) -> LoadedSession:
     return LoadedSession(records, malformed_lines, skipped_invalid_utf8)
 
 
+def load_outline(path: Path) -> LoadedSession:
+    """Read outline records without expanding the complete action graph."""
+    records: list[Record] = []
+    malformed_lines: list[int] = []
+    skipped_invalid_utf8: list[int] = []
+    window = 0
+    last_compacted_line: int | None = None
+    compaction_mirror_open = False
+
+    with path.open("rb") as handle:
+        for line_number, raw_line in enumerate(handle, start=1):
+            try:
+                text_line = raw_line.decode("utf-8")
+            except UnicodeDecodeError:
+                skipped_invalid_utf8.append(line_number)
+                continue
+            if not text_line.strip():
+                continue
+            try:
+                item = json.loads(text_line)
+            except (json.JSONDecodeError, RecursionError):
+                malformed_lines.append(line_number)
+                continue
+            if not isinstance(item, dict):
+                malformed_lines.append(line_number)
+                continue
+
+            item_type = item.get("type")
+            timestamp = str(item.get("timestamp", ""))
+            payload = item.get("payload")
+            if not isinstance(payload, dict):
+                payload = {}
+
+            if item_type == "compacted":
+                window += 1
+                last_compacted_line = line_number
+                compaction_mirror_open = True
+                records.append(
+                    make_record(
+                        line_number,
+                        timestamp,
+                        "compaction",
+                        "compacted",
+                        payload=payload,
+                        window=window,
+                        status="boundary",
+                    )
+                )
+                continue
+
+            if item_type == "event_msg" and payload.get("type") == "context_compacted":
+                mirrored = (
+                    last_compacted_line is not None
+                    and compaction_mirror_open
+                    and line_number > last_compacted_line
+                )
+                if not mirrored:
+                    window += 1
+                records.append(
+                    make_record(
+                        line_number,
+                        timestamp,
+                        "compaction",
+                        "event_msg.context_compacted",
+                        payload=payload,
+                        window=window,
+                        status="boundary-mirror" if mirrored else "boundary-fallback",
+                    )
+                )
+                last_compacted_line = None
+                compaction_mirror_open = False
+                continue
+
+            if item_type == "response_item":
+                payload_type = payload.get("type")
+                if payload_type == "message" and payload.get("role") == "user":
+                    record = parse_response_item(line_number, timestamp, payload, window)
+                    if record is not None:
+                        records.append(record)
+                if response_item_closes_compaction_mirror(payload):
+                    compaction_mirror_open = False
+                continue
+
+            if item_type == "event_msg" and payload.get("type") in {
+                "user_message",
+                "agent_message",
+            }:
+                record = parse_event_message(line_number, timestamp, payload, window)
+                if record is not None:
+                    if record.kind == "user":
+                        records.append(record)
+                    compaction_mirror_open = False
+
+    records = merge_visible_messages(records)
+    records = deduplicate_boundaries(records)
+    return LoadedSession(records, malformed_lines, skipped_invalid_utf8)
+
+
 def resolve_transcript(transcript: str | None, session_id: str | None) -> Path:
     if transcript:
         path = Path(transcript).expanduser().resolve()
@@ -2102,7 +2202,10 @@ def main() -> int:
     args = parser.parse_args()
     try:
         transcript = resolve_transcript(args.transcript, args.session_id)
-        loaded = load_session(transcript)
+        if args.command == "outline":
+            loaded = load_outline(transcript)
+        else:
+            loaded = load_session(transcript)
         if args.command == "show" and not (
             args.line or args.call_id or args.handle or args.turn_id
         ):

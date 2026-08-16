@@ -1,14 +1,14 @@
 ---
 name: rehydrate
-description: Recover session-wide continuity after Codex context compaction. Use only when a compact SessionStart hook injects these instructions or when the user explicitly invokes $rehydrate:rehydrate. Do not invoke automatically before context compaction. Once active, use the native compacted summary as a baseline, recover the final meaningful pre-compaction work segment and whole-session trajectory with a bounded structural index and targeted evidence expansion, autonomously recheck prior evidence during execution, and consult matching session history before the first retry or workaround after a material failure. Never load the full transcript by default.
+description: Recover session-wide continuity after Codex context compaction. Use only after a compact SessionStart injection or explicit $rehydrate:rehydrate invocation, never automatically before compaction. Use the native compacted summary and retained recent turns to establish the current task trajectory; query the final meaningful pre-compaction work segment or older history only when the Agent judges exact earlier context necessary, including when the most recent meaningful segment is insufficient for the relevant whole-session trajectory. Use a bounded structural index and targeted evidence expansion, recheck evidence during execution, and consult matching history before the first retry or workaround after a material failure. Never load the full transcript by default.
 ---
 
 # Rehydrate
 
 Run only when a compact `SessionStart` hook injects these instructions or the user explicitly invokes
-`$rehydrate:rehydrate`. Use Codex's native compacted summary and turns since compaction as the
-baseline, not as a complete record. Do not create a sidecar state file, duplicate the native summary,
-or inject the entire raw transcript into context.
+`$rehydrate:rehydrate`. Use Codex's native compacted summary and retained recent turns as the initial
+evidence. Do not query the transcript merely to retrieve those recent requests again. Do not create a
+sidecar state file, duplicate the native summary, or inject the entire raw transcript into context.
 
 ## Recover continuity
 
@@ -27,10 +27,13 @@ On activation, recover the relevant task trajectory before continuing active wor
    `outline_session.py`, `slice_session.py`, `search_session.py`, or `show_session.py`. Never reuse a
    cached plugin or skill path retained by an earlier task snapshot. Run the helper with Python 3.10
    or newer in a dedicated tool call; never batch a history query with task commands or another retry.
+   Give helper calls a 30-second yield; if one yields, follow its `session_id` or handle to terminal
+   status and never treat interim blank output as empty.
    Treat no matching plugin entry, multiple entries, a missing helper, or unavailable Python as an
    expected probe branch whose predefined next step is the structured-parser fallback below.
 3. Use a progressive query ladder. Each helper command returns JSON and reads without writing:
-   - `outline` returns genuine user-message anchors and top-level compaction boundaries.
+   - `outline` returns genuine user-message anchors and top-level compaction boundaries through a
+     lightweight scan that does not build the full action graph, including on older continuation pages.
    - `slice` pages through safe records for a selected `turn_id` or exclusive line span.
    - `search` returns bounded action-chain candidates for literal term intersections. Add messages
      only when a message lead is specifically needed. Keep `--before-line` and `--after-line` fixed
@@ -42,8 +45,10 @@ On activation, recover the relevant task trajectory before continuing active wor
    broad OR over the whole transcript, or combine candidate indexing with full-record expansion.
    Deduplicate only structurally mirrored `response_item`/`event_msg` pairs; preserve separate records
    at other positions even when their visible text is identical.
-4. First inspect the final meaningful work segment preceding the compaction that activated this
-   skill. Prefer the latest top-level `compacted` record before the injected trigger as the exclusive
+4. Use the native summary and retained recent turns to establish the goal, corrections, constraints,
+   target, verified state, unresolved work, and next step. Do not query if they are clear. If exact tail
+   evidence is missing, recover the final meaningful work segment before the activation compaction.
+   Prefer the latest top-level `compacted` record as the exclusive
    end boundary; use the matching top-level `context_compacted` event only when that record is absent.
    Do not treat `compacted.payload.message`, nested `replacement_history`, the mirrored compaction
    event, or later SessionStart, skill, runtime, and environment wrappers as original tail evidence.
@@ -61,12 +66,14 @@ On activation, recover the relevant task trajectory before continuing active wor
    to select that turn when available; otherwise use the request and boundary as exclusive line
    anchors. When manually invoked without a compaction boundary, use the latest genuine user request
    and subsequent meaningful records.
-5. Follow the relevant chronology across the entire session, starting with the user's initial goal
-   for the active task. Continue through later clarifications, alternatives, accepted decisions,
-   corrections, constraints, and scope changes. Do not limit recovery to the latest segment before
-   compaction, do not let the immediate tail stand in for the whole task, and do not let the initial
-   goal override a later correction. Page the user-message outline backward until the initial relevant
-   goal and later governing corrections are clear, then expand only selected turns and action evidence.
+5. Let the Agent decide whether earlier history is needed. If the most recent meaningful segment is
+   relevant but insufficient to establish the governing request, decisions, dependencies, or state,
+   continue backward through `outline` pages and expand selected evidence. Do the same if a referent
+   remains unclear or an older goal, decision, correction, authority, failure, or dependency could
+   change the next action. Continue only until the relevant chronology across the entire session is
+   clear, from the initial goal through later clarifications, decisions, corrections, constraints,
+   and scope changes. Do not let the immediate tail stand in for the whole task or the initial goal
+   override a later correction.
 6. Prioritize observable assistant execution details that a compacted summary may omit:
    commentary and progress updates; tool or function calls paired with their results; commands;
    patches and file changes; test and validation results; subagent findings; errors, retries,
@@ -76,15 +83,14 @@ On activation, recover the relevant task trajectory before continuing active wor
    `call_id` for an immediate call/result pair, and observable `cell_id`/numeric `session_id` handles
    for a yielded command through its wait or write continuation to terminal status. A running or
    yielded result is not terminal. Mark missing mates as unpaired instead of inferring success.
-8. Treat bounded pages and previews only as transport controls. They are never semantic stopping
-   rules or evidence by themselves. Start each query stage with the helper defaults; do not raise page
-   or preview limits for initial exploration or use maximum values as a substitute for narrowing.
-   The `limit default/min..cap; preview default/min..cap` contracts are `outline 24/1..64;
+8. Treat pages and previews as transport controls, not semantic evidence. Start each query stage with
+   the helper defaults, omit both controls initially, and do not raise page or preview limits for initial
+   exploration. The `limit default/min..cap;
+   preview default/min..cap` contracts are `outline 24/1..64;
    120/40..320`, `slice 24/1..32; 240/40..500`, `search 4/1..12; 160/40..400`, and `show 8/1..12;
    1000/80..2000`. Values above a cap are capped by the helper; values below a minimum and non-integers
-   remain invalid. Omit both controls initially instead of guessing values.
-   Continue another page or refine the anchor until the task history is sufficient; never stop because
-   of a fixed record count or time window. If `has_more`,
+   remain invalid. Do not continue solely because `has_more` is true; page farther only when the Agent
+   still needs earlier evidence. A fixed record count or time window is not a semantic stopping rule. If
    `needs_refinement`, `input_incomplete`, `output_limited`, `references_incomplete`, or
    `excerpt_truncated` affects the conclusion, narrow by compaction window, `turn_id`, operation,
    target, call ID, handle, and stable error intersection. Do not solve truncation by increasing the
@@ -143,10 +149,9 @@ while planning, editing, calling tools, responding to results, and verifying wor
 
 ## Handle later requests
 
-Interpret each later user message against the recovered chronology and all newer turns. Treat a
-short or referential follow-up as a possible change to the existing task. If a missing detail could
-materially change the interpretation or action, run another targeted lookup across the relevant
-part of the whole session rather than assuming only recent pre-compaction history matters.
+Interpret each later user message against recovered chronology and newer turns. Treat a referential
+follow-up as a possible task change. Use current context first; query older history only when missing
+detail could change the action.
 
 Current instructions and the newest user request take precedence over historical requests. Current
 workspace evidence takes precedence over old progress claims. Ask the user when relevant evidence
