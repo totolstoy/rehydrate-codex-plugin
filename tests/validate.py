@@ -243,6 +243,7 @@ required_fallback_phrases = (
     "native compacted summary and retained recent turns",
     "do not query those recent requests again",
     "most recent meaningful segment is relevant but insufficient",
+    "continue backward through older history across the entire session",
     "only when current context lacks exact tail evidence",
     "at least a 30-second execution yield",
     "running/yielded handle",

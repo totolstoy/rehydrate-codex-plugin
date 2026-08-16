@@ -59,7 +59,7 @@ jobs:
           printf '%s\n' "$fallback" | grep -F '<skill-load-fallback>'
           printf '%s\n' "$fallback" | grep -F 'final meaningful pre-compaction work segment'
           printf '%s\n' "$fallback" | grep -F 'latest top-level compacted record'
-          printf '%s\n' "$fallback" | grep -F 'tail supplements rather than replaces whole-session recovery'
+          printf '%s\n' "$fallback" | grep -F 'continue backward through older history across the entire session'
           printf '%s\n' "$fallback" | grep -F 'observable assistant actions'
           printf '%s\n' "$fallback" | grep -F 'before the first retry or workaround'
           printf '%s\n' "$fallback" | grep -F 'most recent verified success'
@@ -175,7 +175,7 @@ jobs:
           if (-not $fallbackJoined.Contains('latest top-level compacted record')) {
             throw 'Missing fallback compact boundary'
           }
-          if (-not $fallbackJoined.Contains('tail supplements rather than replaces whole-session recovery')) {
+          if (-not $fallbackJoined.Contains('continue backward through older history across the entire session')) {
             throw 'Fallback tail replaced whole-session recovery'
           }
           if (-not $fallbackJoined.Contains('observable assistant actions')) {
