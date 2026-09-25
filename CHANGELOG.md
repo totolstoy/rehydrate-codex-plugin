@@ -4,6 +4,36 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+## 0.4.5 - 2026-09-26
+
+- Restrict patch exemptions to raw patch inputs so mixed history-reader calls still suppress echoes.
+- Preserve wrapped patch and documentation evidence by ignoring command examples in JavaScript
+  literals/comments, while still filtering history queries executed inside template expressions.
+- Condense the injected skill without changing hook configuration; reserve at least 3 KiB for
+  SessionStart metadata and test direct hook startup, long/Unicode paths and CRLF skill files.
+
+- Exclude injected subagent-notification wrappers from genuine user anchors and evidence while
+  preserving ordinary tag mentions and structured visible subagent findings.
+- Separate count-based pagination from refinement, with explicit input/byte-limit reasons.
+- Document direct query examples and reuse per-activation discovery without routine help probes.
+
+- Expose scope-bounded history-query suppression counts in search, slice and show, including
+  possible collateral loss of task evidence from mixed calls. Keep query bodies private and
+  distinguish retained call/result pairing from execution-chain completeness.
+
+- Route ordinary recall through available native history tools; retain direct helper reads for MCP
+  results, full async output and exact evidence. No native-tool dependency or automatic reinstall.
+- Add opt-in `search --index-only` and `show --results-only` to reduce repeated body output while
+  preserving anchors, safe projections, related-chain selection and chronological result pagination.
+- Keep the first material-failure history lookup mandatory regardless of remembered old decisions.
+  Prefer the failed-call boundary so attempts since activation remain in scope; expand relevant
+  candidates only and reuse same-key lookups while their conclusions remain valid.
+- Report unknown history completeness independently of excerpt truncation and execution status.
+- Exclude native history-reader echoes from ordinary evidence, including static code-mode calls in
+  mixed scripts and template interpolations, while preserving quoted documentation examples.
+- Add regression cases for index pagination, MCP results/redaction, missing results and early async
+  output. Update both compact-hook fallback paths with the same recovery policy.
+
 ## 0.4.4 - 2026-08-10
 
 - Use the native compacted summary and retained recent turns without querying them again; let the Agent

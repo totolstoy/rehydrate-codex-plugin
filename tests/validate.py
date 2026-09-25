@@ -28,9 +28,8 @@ def load_frontmatter(path: Path):
 manifest = load_json(PLUGIN / ".codex-plugin" / "plugin.json")
 assert manifest["name"] == "rehydrate"
 assert re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", manifest["version"])
-assert manifest["version"] == "0.4.4"
 release_version = manifest["version"].split("+", 1)[0]
-assert release_version == "0.4.4"
+assert release_version == "0.4.5"
 assert manifest["license"] == "MIT"
 assert manifest["skills"] == "./skills/"
 assert manifest["repository"].startswith("https://github.com/")
@@ -52,15 +51,8 @@ assert skill_meta["name"] == "rehydrate"
 description = skill_meta["description"].lower()
 for phrase in (
     "context compaction",
-    "final meaningful pre-compaction work segment",
-    "whole-session trajectory",
-    "bounded structural index",
-    "targeted evidence expansion",
-    "native compacted summary",
-    "retained recent turns",
-    "agent judges exact earlier context necessary",
-    "most recent meaningful segment is insufficient",
-    "during execution",
+    "explicit invocation",
+    "bounded history lookup",
     "before the first retry or workaround",
 ):
     assert phrase in description, f"Missing skill description contract: {phrase}"
@@ -169,6 +161,12 @@ for phrase in (
     "let the agent decide whether earlier history is needed",
     "most recent meaningful segment is relevant but insufficient",
     "do not continue solely because `has_more` is true",
+    "search --index-only",
+    "--include-related --results-only",
+    "do not require remembering an old decision",
+    "history_completeness: unknown",
+    "current failure's call line",
+    "read_thread",
 ):
     assert phrase in skill_lower, f"Missing skill contract: {phrase}"
 
@@ -293,7 +291,7 @@ for script in ("rehydrate-on-compact.sh", "rehydrate-on-compact.ps1"):
     script_text = script_path.read_text(encoding="utf-8")
     assert "$rehydrate:rehydrate" in script_text
     assert "<name>rehydrate:rehydrate</name>" in script_text
-    assert '<rehydrate-runtime version="0.4.4" />' in script_text
+    assert f'<rehydrate-runtime version="{release_version}" />' in script_text
     assert "<skill-load-fallback>" in script_text
     for phrase in required_fallback_phrases:
         assert phrase.lower() in script_text.lower(), f"Missing fallback contract in {script}: {phrase}"
@@ -301,11 +299,19 @@ for script in ("rehydrate-on-compact.sh", "rehydrate-on-compact.ps1"):
     assert "do not open or resolve a cached skill.md locator" in script_text.lower()
     assert "posttooluse" not in script_text.lower()
     assert "post-tool-checkpoint" not in script_text.lower()
+    for policy in ("search --index-only", "--results-only", "no old decision is remembered",
+                   "current failed call line", "truncated=false", "native tools are unavailable"):
+        assert policy in script_text, f"Missing 0.4.5 fallback policy in {script}: {policy}"
 
 assert "${PLUGIN_ROOT:-}" in (PLUGIN / "scripts" / "rehydrate-on-compact.sh").read_text(encoding="utf-8")
 assert "$env:PLUGIN_ROOT" in (PLUGIN / "scripts" / "rehydrate-on-compact.ps1").read_text(encoding="utf-8")
 
-payload = '{"source":"compact","session_id":"test"}'
+payload = json.dumps({
+    "source": "compact",
+    "session_id": "00000000-0000-0000-0000-000000000000",
+    "cwd": "/example/workspace",
+    "transcript_path": "/example/sessions/2026/09/18/rollout-00000000-0000-0000-0000-000000000000.jsonl",
+})
 hook_env = os.environ.copy()
 hook_env["PLUGIN_ROOT"] = str(PLUGIN)
 posix_hook = PLUGIN / "scripts" / "rehydrate-on-compact.sh"
@@ -320,7 +326,7 @@ hook_result = subprocess.run(
 hook_output = hook_result.stdout
 hook_output_search = re.sub(r"\s+", " ", hook_output)
 assert "<rehydrate-trigger>" in hook_output
-assert '<rehydrate-runtime version="0.4.4" />' in hook_output
+assert f'<rehydrate-runtime version="{release_version}" />' in hook_output
 assert "<skill>" in hook_output
 assert "<name>rehydrate:rehydrate</name>" in hook_output
 assert skill_text in hook_output
@@ -385,7 +391,7 @@ assert "most recent meaningful segment is relevant but insufficient" in changelo
 assert "lightweight structural scan" in changelog
 assert "continue to terminal status" in changelog
 for phrase in (
-    "Current release: `0.4.4`.",
+    "Current release: `0.4.5`.",
     "final meaningful pre-compaction work segment",
     "latest genuine user message before the compaction boundary",
     "native compacted summary and retained recent turns",

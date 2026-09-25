@@ -27,6 +27,7 @@ jobs:
       - run: python -m pip install PyYAML
       - run: python tests/validate.py
       - run: python tests/test_query_session.py
+      - run: python tests/test_compact_hook.py
       - run: sh -n plugins/rehydrate/scripts/rehydrate-on-compact.sh
       - name: Smoke test POSIX compact hook
         run: |
@@ -36,7 +37,7 @@ jobs:
           plugin_root="$PWD/plugins/rehydrate"
           output=$(printf '%s' '{"source":"compact","session_id":"test"}' | PLUGIN_ROOT="$plugin_root" plugins/rehydrate/scripts/rehydrate-on-compact.sh)
           printf '%s\n' "$output" | grep -F '<rehydrate-trigger>'
-          printf '%s\n' "$output" | grep -F '<rehydrate-runtime version="0.4.4" />'
+          printf '%s\n' "$output" | grep -F '<rehydrate-runtime version="0.4.5" />'
           printf '%s\n' "$output" | grep -F '<name>rehydrate:rehydrate</name>'
           printf '%s\n' "$output" | grep -F '# Rehydrate'
           printf '%s\n' "$output" | grep -F 'complete skill body is embedded below and is already loaded'
@@ -91,6 +92,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: python tests/test_query_session.py
+      - run: python tests/test_compact_hook.py
       - name: Smoke test PowerShell compact hook
         shell: powershell
         run: |
@@ -108,7 +110,7 @@ jobs:
           if (-not $joined.Contains('<rehydrate-trigger>')) {
             throw 'Missing rehydrate trigger marker'
           }
-          if (-not $joined.Contains('<rehydrate-runtime version="0.4.4" />')) {
+          if (-not $joined.Contains('<rehydrate-runtime version="0.4.5" />')) {
             throw 'Missing diagnostic Rehydrate runtime marker'
           }
           if (-not $joined.Contains('<name>rehydrate:rehydrate</name>')) {

@@ -204,6 +204,349 @@ class QuerySessionTests(unittest.TestCase):
     def run_query(self, *args):
         return self.run_query_on(self.transcript, *args)
 
+    def assert_query_action_visibility(self, code, *, query):
+        marker = "ACTION_RESULT_EVIDENCE"
+        transcript = self.write_transcript("query-action-visibility.jsonl", [
+            call("probe", "exec", code, "turn"),
+            result("probe", marker, "turn"),
+        ])
+        for args in (
+            ("search", "--term", marker),
+            ("slice",),
+            ("show", "--call-id", "probe"),
+            ("show", "--call-id", "probe", "--results-only"),
+        ):
+            with self.subTest(args=args):
+                data, _ = self.run_query_on(transcript, *args)
+                metadata = data["query_filter"]
+                self.assertEqual(metadata["body_omitted_records"], 2 if query else 0)
+                self.assertEqual(metadata["mixed_call_evidence_may_be_omitted"], query)
+                self.assertEqual("warning" in metadata, query)
+                bodies = json.dumps(data.get("items", data.get("matches", [])))
+                if query:
+                    self.assertNotIn(marker, bodies)
+                else:
+                    self.assertIn(marker, bodies)
+                if args[0] == "search":
+                    self.assertEqual(data["total_matches"], 0 if query else 1)
+                elif args[0] == "slice":
+                    self.assertEqual(data["returned"], 0 if query else 2)
+                else:
+                    self.assertEqual(data["returned"], 1 if "--results-only" in args else 2)
+                    self.assertTrue(all(
+                        item.get("diagnostic_only", False) == query for item in data["items"]
+                    ))
+
+    def test_index_only_preserves_candidates_without_message_or_tool_bodies(self):
+        transcript = self.write_transcript("index.jsonl", [
+            message("user", "inspect widget PRIVATE_MESSAGE_BODY", "turn"),
+            call("probe", "exec", "inspect widget PRIVATE_COMMAND_BODY", "turn"),
+            result("probe", '{"exit_code":1,"output":"widget PRIVATE_RESULT_BODY"}', "turn"),
+        ])
+        regular, regular_raw = self.run_query_on(
+            transcript, "search", "--term", "widget", "--include-messages",
+        )
+        indexed, indexed_raw = self.run_query_on(
+            transcript, "search", "--term", "widget", "--include-messages", "--index-only",
+        )
+        self.assertEqual(indexed["total_matches"], 2)
+        self.assertEqual(
+            [(m["anchor_line"], m["kind"]) for m in regular["matches"]],
+            [(m["anchor_line"], m["kind"]) for m in indexed["matches"]],
+        )
+        self.assertEqual(indexed["matches"][0]["state"], "failed")
+        self.assertNotIn("PRIVATE_", indexed_raw)
+        self.assertNotIn('"excerpt"', indexed_raw)
+        self.assertLess(len(indexed_raw), len(regular_raw))
+
+    def test_index_only_cursor_keeps_all_candidates_reachable(self):
+        transcript = self.write_transcript("index-pages.jsonl", [
+            record for n in range(6) for record in (
+                call(f"c{n}", "exec", "inspect widget", "turn"),
+                result(f"c{n}", '{"exit_code":0}', "turn"),
+            )
+        ])
+        args = ["search", "--term", "widget", "--index-only"]
+        first, _ = self.run_query_on(transcript, *args)
+        second, _ = self.run_query_on(
+            transcript, *args, "--cursor-before-line", str(first["next_cursor_before_line"]),
+        )
+        self.assertEqual(
+            [m["call_ids"][0] for m in first["matches"] + second["matches"]],
+            ["c5", "c4", "c3", "c2", "c1", "c0"],
+        )
+        self.assertFalse(second["has_more"])
+
+    def test_results_only_keeps_early_async_output_and_paginates_after_expansion(self):
+        transcript = self.write_transcript("async-results.jsonl", [
+            call("start", "exec", "run widget", "turn"),
+            result("start", '{"session_id":901,"output":"EARLY"}', "turn"),
+            call("finish", "write_stdin", '{"session_id":901}', "turn"),
+            result("finish", '{"exit_code":7,"output":"LATE"}', "turn"),
+        ])
+        args = ["show", "--call-id", "start", "--include-related", "--results-only", "--limit", "1"]
+        first, _ = self.run_query_on(transcript, *args)
+        second, _ = self.run_query_on(
+            transcript, *args, "--after-line", str(first["next_after_line"]),
+        )
+        self.assertEqual(first["selected"], 2)
+        self.assertIn("EARLY", first["items"][0]["excerpt"])
+        self.assertIn("LATE", second["items"][0]["excerpt"])
+        self.assertEqual(second["items"][0]["status"], "exit:7")
+        self.assertTrue(all(i["kind"] == "result" for i in first["items"] + second["items"]))
+        self.assertFalse(second["has_more"])
+        self.assertEqual(second["history_completeness"], "unknown")
+
+    def test_results_only_preserves_mcp_return_and_redacts_secrets(self):
+        transcript = self.write_transcript("mcp-results.jsonl", [
+            call("mcp", "mcp__blender__execute_blender_code", '{"code":"print(55)"}', "turn"),
+            result("mcp", {"content": [{"type": "text", "text": "orientation 55.0"}],
+                           "isError": True, "api_key": "PRIVATE_CREDENTIAL"}, "turn"),
+        ])
+        data, raw = self.run_query_on(transcript, "show", "--call-id", "mcp", "--results-only")
+        self.assertEqual(data["returned"], 1)
+        self.assertIn("orientation 55.0", data["items"][0]["excerpt"])
+        self.assertEqual(data["items"][0]["status"], "failed")
+        self.assertNotIn("PRIVATE_CREDENTIAL", raw)
+        self.assertNotIn("print(55)", raw)
+
+    def test_results_only_missing_result_is_not_reported_complete(self):
+        transcript = self.write_transcript("missing-result.jsonl", [
+            call("missing", "exec", "run widget", "turn"),
+        ])
+        data, _ = self.run_query_on(transcript, "show", "--call-id", "missing", "--results-only")
+        self.assertEqual(data["returned"], 0)
+        self.assertEqual(data["history_completeness"], "unknown")
+
+    def test_native_history_echo_is_excluded_but_documentation_probe_is_not(self):
+        transcript = self.write_transcript("native-reader.jsonl", [
+            call("native", "mcp__codex_app__read_thread", '{"threadId":"target"}', "turn"),
+            result("native", '{"output":"widget NATIVE_ECHO"}', "turn"),
+            call("wrapped", "exec", 'text(await tools.mcp__codex_app__read_thread({threadId:"target"}));', "turn"),
+            result("wrapped", '{"output":"widget WRAPPED_ECHO"}', "turn"),
+            call("mixed", "exec", 'text(await tools.exec_command({cmd:"pwd"})); text(await tools.mcp__codex_app__read_thread({threadId:"target"}));', "turn"),
+            result("mixed", '{"output":"widget MIXED_ECHO"}', "turn"),
+            call("template", "exec", 'text(`history: ${await tools.mcp__codex_app__read_thread({threadId:"target"})}`);', "turn"),
+            result("template", '{"output":"widget TEMPLATE_ECHO"}', "turn"),
+            call("nested", "exec", 'text(`outer ${`inner ${await tools.mcp__codex_app__read_thread({threadId:"target"})}`}`);', "turn"),
+            result("nested", '{"output":"widget NESTED_ECHO"}', "turn"),
+            call("docs", "exec", '{"cmd":"rg mcp__codex_app__read_thread documentation.md"}', "turn"),
+            result("docs", "widget documentation", "turn"),
+            call("quoted", "exec", 'text("tools.mcp__codex_app__read_thread({}) widget");', "turn"),
+            result("quoted", "widget quoted example", "turn"),
+        ])
+        data, raw = self.run_query_on(transcript, "search", "--term", "widget")
+        self.assertEqual({m["call_ids"][0] for m in data["matches"]}, {"docs", "quoted"})
+        self.assertNotIn("NATIVE_ECHO", raw)
+        self.assertNotIn("WRAPPED_ECHO", raw)
+        self.assertNotIn("MIXED_ECHO", raw)
+        self.assertNotIn("TEMPLATE_ECHO", raw)
+        self.assertNotIn("NESTED_ECHO", raw)
+        shown, raw = self.run_query_on(transcript, "show", "--call-id", "native", "--results-only")
+        self.assertTrue(shown["items"][0]["diagnostic_only"])
+        self.assertNotIn("NATIVE_ECHO", raw)
+
+    def test_native_reader_examples_in_literals_and_comments_remain_evidence(self):
+        samples = [
+            'text(`tools.mcp__codex_app__read_thread({}) widget`);',
+            'text(`literal \\${tools.mcp__codex_app__read_thread({})} widget`);',
+            'text(`example ${"tools.mcp__codex_app__read_thread({})"} widget`);',
+            '// tools.mcp__codex_app__read_thread({})\ntext("widget");',
+            '/* tools.mcp__codex_app__read_thread({}) */ text("widget");',
+            'text(await tools.exec_command({cmd:"rg tools.mcp__codex_app__read_thread documentation.md"}));',
+        ]
+        for n, sample in enumerate(samples):
+            with self.subTest(sample=sample):
+                transcript = self.write_transcript(f"literal-{n}.jsonl", [
+                    call("docs", "exec", sample, "turn"),
+                    result("docs", "widget documentation", "turn"),
+                ])
+                data, _ = self.run_query_on(transcript, "search", "--term", "widget", "--index-only")
+                self.assertEqual(data["total_matches"], 1)
+
+    def test_patch_marker_does_not_exempt_mixed_history_queries(self):
+        readers = (
+            'text(await tools.mcp__codex_app__read_thread({threadId:"target"}));',
+            'text(await tools.exec_command({cmd:"python3 query_session.py search --term old"}));',
+        )
+        patch = 'text(await tools.apply_patch("*** Begin Patch\\n*** End Patch"));'
+        for reader in readers:
+            for code in (reader + patch, patch + reader, 'const label="*** Begin Patch";' + reader):
+                with self.subTest(code=code):
+                    transcript = self.write_transcript("mixed-patch.jsonl", [
+                        call("mixed", "exec", code, "turn"),
+                        result("mixed", '{"output":"PRIVATE_HISTORY_ECHO"}', "turn"),
+                    ])
+                    for args in (
+                        ("search", "--term", "PRIVATE_HISTORY_ECHO"),
+                        ("slice",),
+                        ("show", "--call-id", "mixed", "--results-only"),
+                    ):
+                        data, _ = self.run_query_on(transcript, *args)
+                        self.assertEqual(data["query_filter"]["body_omitted_records"], 2)
+                        if args[0] == "search":
+                            self.assertEqual(data["total_matches"], 0)
+                        elif args[0] == "slice":
+                            self.assertEqual(data["returned"], 0)
+                        else:
+                            self.assertTrue(data["items"][0]["diagnostic_only"])
+                            self.assertNotIn("PRIVATE_HISTORY_ECHO", json.dumps(data["items"]))
+
+    def test_actual_patch_with_history_reader_examples_remains_evidence(self):
+        patch = (
+            "\n*** Begin Patch\n*** Add File: example.js\n"
+            '+text(await tools.mcp__codex_app__read_thread({threadId:"target"}));\n'
+            '+// python3 query_session.py search --term widget\n'
+            "*** End Patch\n"
+        )
+        transcript = self.write_transcript("actual-patch.jsonl", [
+            call("patch", "apply_patch", patch, "turn"),
+            result("patch", "PATCH_APPLIED", "turn"),
+        ])
+        data, _ = self.run_query_on(transcript, "search", "--term", "PATCH_APPLIED")
+        self.assertEqual(data["total_matches"], 1)
+        self.assertEqual(data["query_filter"]["body_omitted_records"], 0)
+        data, raw = self.run_query_on(transcript, "show", "--call-id", "patch")
+        self.assertIn("*** Begin Patch", raw)
+        self.assertFalse(any(item.get("diagnostic_only") for item in data["items"]))
+
+    def test_wrapped_patch_with_helper_examples_remains_evidence(self):
+        patch = (
+            "*** Begin Patch\n*** Add File: example.js\n"
+            "+text(await tools.exec_command({cmd:'python3 query_session.py search --term old'}));\n"
+            "*** End Patch\n"
+        )
+        ordinary = 'text(await tools.exec_command({cmd:"pwd"}));'
+        for wrapped in (
+            f"text(await tools.apply_patch(`{patch}`));",
+            f"text(await tools.apply_patch({json.dumps(patch)}));",
+        ):
+            for code in (wrapped, ordinary + wrapped, wrapped + ordinary):
+                with self.subTest(code=code):
+                    self.assert_query_action_visibility(code, query=False)
+
+    def test_helper_examples_in_literals_and_comments_remain_evidence(self):
+        example = "tools.exec_command({cmd:'python3 query_session.py search --term old'})"
+        samples = (
+            f"text({json.dumps(example)});",
+            f"text(`{example}`);",
+            f"text(`literal \\${{{example}}}`);",
+            f"text(`example ${{{json.dumps(example)}}}`);",
+            f"// {example}\ntext('documentation');",
+            f"/* {example} */ text('documentation');",
+            f'text(await tools.exec_command({{cmd:"pwd"}})); // {example}',
+            'text(await tools.exec_command({cmd:"pwd","example-cmd":"python3 query_session.py search --term old"}));',
+            'const example={cmd:"python3 query_session.py search --term old"}; text("tools.exec_command");',
+        )
+        for code in samples:
+            with self.subTest(code=code):
+                self.assert_query_action_visibility(code, query=False)
+
+    def test_wrapped_patch_does_not_hide_executed_helper_queries(self):
+        patches = (
+            "text(await tools.apply_patch(`*** Begin Patch\n*** Add File: example.js\n"
+            "+text(await tools.exec_command({cmd:'python3 query_session.py search --term old'}));\n"
+            "*** End Patch\n`));",
+            "text(await tools.apply_patch(`*** Begin Patch\n*** Add File: example.js\n"
+            '+{cmd: "unterminated\n*** End Patch\n`));',
+        )
+        reader = 'text(await tools.exec_command({cmd:"python3 query_session.py search --term old"}));'
+        for patch in patches:
+            for code in (reader + patch, patch + reader):
+                with self.subTest(code=code):
+                    self.assert_query_action_visibility(code, query=True)
+
+    def test_helper_queries_in_template_interpolations_are_isolated(self):
+        reader = 'await tools.exec_command({cmd:"python3 query_session.py search --term old"})'
+        samples = (
+            "text(`history: ${" + reader + "}`);",
+            "text(`outer ${`inner ${" + reader + "}`}`);",
+            'text(await tools.exec_command({cmd:`printf "${' + reader + '}"`}));',
+            'text(await tools.exec_command({cmd:`printf "${`inner ${' + reader + '}`}"`}));',
+            "text(await tools.apply_patch(`*** Begin Patch\n*** Add File: example.txt\n+${"
+            + reader + "}\n*** End Patch\n`));",
+            'text(await tools.exec_command({cmd:`python3 query_session.py search --term ${"old"}`}));',
+        )
+        for code in samples:
+            with self.subTest(code=code):
+                self.assert_query_action_visibility(code, query=True)
+
+    def test_quoted_command_keys_preserve_helper_detection(self):
+        command = "python3 query_session.py search --term old"
+        for key in ("cmd", "command", "script"):
+            samples = (
+                json.dumps({key: command}),
+                "text(await tools.exec_command(" + json.dumps({key: command}) + "));",
+                f"text(await tools.exec_command({{{key!r}: {command!r}}}));",
+            )
+            for code in samples:
+                with self.subTest(code=code):
+                    self.assert_query_action_visibility(code, query=True)
+
+    def test_mixed_query_warns_without_exposing_bodies_or_claiming_complete_chain(self):
+        for reader in (
+            'text(await tools.exec_command({cmd:"python3 query_session.py search --term old"}));',
+            'text(await tools.mcp__codex_app__read_thread({threadId:"target"}));',
+        ):
+            transcript = self.write_transcript("mixed-warning.jsonl", [
+                call("mixed", "exec", reader + 'text(await tools.exec_command({cmd:"run-test"}));', "turn"),
+                result("mixed", 'PRIVATE_QUERY_ECHO {"session_id":65112,"output":"PRIVATE_EARLY_OUTPUT"}', "turn"),
+                call("wait", "exec", 'text(await tools.write_stdin({session_id:65112,chars:""}));', "turn"),
+                result("wait", '{"exit_code":0,"output":"TESTS_PASSED"}', "turn"),
+            ])
+            for args in (
+                ("search", "--term", "TESTS_PASSED", "--index-only"),
+                ("search", "--term", "not-found"),
+                ("slice",),
+                ("slice", "--include-query-actions"),
+                ("show", "--call-id", "wait", "--include-related", "--results-only"),
+                ("show", "--call-id", "mixed", "--results-only"),
+            ):
+                with self.subTest(reader=reader, args=args):
+                    data, raw = self.run_query_on(transcript, *args)
+                    self.assertEqual(data["query_filter"]["body_omitted_records"], 2)
+                    self.assertTrue(data["query_filter"]["mixed_call_evidence_may_be_omitted"])
+                    self.assertIn("complete execution chain", data["query_filter"]["warning"])
+                    self.assertNotIn("PRIVATE_QUERY_ECHO", raw)
+                    self.assertNotIn("PRIVATE_EARLY_OUTPUT", raw)
+                    self.assertFalse(data["needs_refinement"])
+
+    def test_query_filter_counts_obey_bounds_not_search_terms_or_cursor(self):
+        transcript = self.write_transcript("filter-bounds.jsonl", [
+            call("query", "exec", "python3 query_session.py outline", "old"),
+            result("query", "PRIVATE_ECHO", "old"),
+            call("normal", "exec", "inspect widget", "new"),
+            result("normal", '{"exit_code":0,"output":"widget"}', "new"),
+        ])
+        for args, count in (
+            (("search", "--term", "absent"), 2),
+            (("search", "--term", "widget", "--cursor-before-line", "2"), 2),
+            (("search", "--term", "widget", "--after-line", "2"), 0),
+            (("search", "--term", "widget", "--after-line", "1", "--before-line", "3"), 1),
+            (("slice", "--turn-id", "new"), 0),
+            (("slice", "--after-line", "1", "--before-line", "3"), 1),
+            (("show", "--call-id", "normal", "--after-line", "2"), 0),
+            (("show", "--call-id", "query", "--before-line", "2"), 1),
+            (("show", "--turn-id", "new"), 0),
+        ):
+            with self.subTest(args=args):
+                data, raw = self.run_query_on(transcript, *args)
+                metadata = data["query_filter"]
+                self.assertEqual(metadata["body_omitted_records"], count)
+                self.assertEqual(metadata["mixed_call_evidence_may_be_omitted"], bool(count))
+                self.assertEqual("warning" in metadata, bool(count))
+                self.assertNotIn("PRIVATE_ECHO", raw)
+
+    def test_documentation_probe_does_not_raise_query_suppression_warning(self):
+        transcript = self.write_transcript("docs-warning.jsonl", [
+            call("docs", "exec", '{"cmd":"rg query_session.py README.md"}', "turn"),
+            result("docs", "documentation", "turn"),
+        ])
+        data, _ = self.run_query_on(transcript, "search", "--term", "documentation")
+        self.assertEqual(data["total_matches"], 1)
+        self.assertEqual(data["query_filter"]["body_omitted_records"], 0)
+        self.assertNotIn("warning", data["query_filter"])
+
     def test_help_exposes_single_launcher_and_output_control_contracts(self):
         root_help = subprocess.run(
             [sys.executable, str(QUERY), "--help"],
@@ -298,6 +641,57 @@ class QuerySessionTests(unittest.TestCase):
         self.assertTrue(all(item["window"] == 1 for item in payload["items"]))
         self.assertNotIn("irrelevant work", output)
         self.assertNotIn("injected wrapper", output)
+
+    def test_subagent_notifications_are_not_user_requests(self):
+        records = [message("user", "Please check the change", "request")]
+        for index, opening in enumerate((
+            "<subagent_notification>", '<subagent_notification agent_id="worker">',
+            "  <subagent_notification\nagent_id=\"worker\">",
+        )):
+            text = opening + 'HIDDEN_NOTIFICATION_BODY</subagent_notification>'
+            records.append(message("user", text, f"notice-{index}"))
+            if index != 1:
+                records.append(event("user", text))
+        records.append(event("user", "<subagent_notification>EVENT_ONLY</subagent_notification>"))
+        records.append(message("user", "Explain <subagent_notification> classification", "followup"))
+        records.append({"type": "response_item", "payload": {
+            "type": "agent_message", "author": "worker",
+            "content": [{"type": "input_text", "text": "Visible worker finding"}],
+        }})
+        transcript = self.write_transcript("notifications.jsonl", records)
+        outline, raw = self.run_query_on(transcript, "outline")
+        self.assertEqual([item["excerpt"] for item in outline["items"]], [
+            "Please check the change", "Explain <subagent_notification> classification",
+        ])
+        for args in (("slice",), ("search", "--term", "HIDDEN_NOTIFICATION_BODY", "--include-messages")):
+            data, raw = self.run_query_on(transcript, *args)
+            self.assertNotIn("HIDDEN_NOTIFICATION_BODY", json.dumps(data.get("items", data.get("matches"))))
+            self.assertNotIn("EVENT_ONLY", raw)
+            if args[0] == "slice":
+                self.assertIn("Visible worker finding", raw)
+
+    def test_normal_pagination_does_not_require_refinement(self):
+        transcript = self.write_transcript("pagination-state.jsonl", [
+            message("user", "needle first", "turn"),
+            message("user", "needle second", "turn"),
+            call("a", "exec", "needle", "turn"),
+            result("a", '{"exit_code":0,"output":"needle"}', "turn"),
+            call("b", "exec", "needle", "turn"),
+            result("b", '{"exit_code":0,"output":"needle"}', "turn"),
+        ])
+        for args in (("outline",), ("slice",), ("search", "--term", "needle"),
+                     ("show", "--turn-id", "turn")):
+            with self.subTest(args=args):
+                data, _ = self.run_query_on(transcript, *args, "--limit", "1")
+                self.assertTrue(data["has_more"])
+                self.assertFalse(data["needs_refinement"])
+                self.assertEqual(data["refinement_reasons"], [])
+                self.assertTrue(any(key.startswith("next_") for key in data))
+
+    def test_incomplete_input_has_explicit_refinement_reason(self):
+        data, _ = self.run_query("slice")
+        self.assertTrue(data["needs_refinement"])
+        self.assertIn("input_incomplete", data["refinement_reasons"])
 
     def test_output_controls_cap_high_values_but_reject_low_or_non_integer_values(self):
         def excerpts(value):
@@ -1732,6 +2126,9 @@ class QuerySessionTests(unittest.TestCase):
             payload, _ = self.run_query_on(transcript, *args)
             anchors.extend(match["anchor_line"] for match in payload["matches"])
             saw_output_limit = saw_output_limit or payload.get("output_limited", False)
+            if payload.get("output_limited"):
+                self.assertTrue(payload["needs_refinement"])
+                self.assertIn("output_limited", payload["refinement_reasons"])
             if not payload["has_more"]:
                 break
             self.assertIn("next_cursor_before_line", payload)

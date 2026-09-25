@@ -1,6 +1,6 @@
 {
   "name": "rehydrate",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "description": "Lets Codex recover and recheck session-wide continuity during execution.",
   "author": {
     "name": "totolstoy",

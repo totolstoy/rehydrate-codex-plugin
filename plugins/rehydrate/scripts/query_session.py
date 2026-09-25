@@ -84,6 +84,7 @@ MAX_TERM_CHARS = 256
 MAX_SANITIZE_DEPTH = 64
 QUERY_SCRIPT_NAMES = ("query_session.py", "query-session.py")
 QUERY_COMMANDS = ("outline", "slice", "search", "show")
+NATIVE_HISTORY_READER = "mcp__codex_app__read_thread"
 OUTPUT_CONTROL_CONTRACTS = {
     "outline": {"limit": (1, 24, 64), "preview-chars": (40, 120, 320)},
     "slice": {"limit": (1, 24, 32), "preview-chars": (40, 240, 500)},
@@ -97,9 +98,13 @@ HISTORY_PARSER_RE = re.compile(
     r"|json(?:document|node)\]\s*::\s*parse|jsonserializer\]\s*::\s*deserialize"
     r"|select-string)"
 )
+# Leave values unconsumed so nested executable template expressions remain searchable.
 JS_COMMAND_FIELD_RE = re.compile(
-    r"(?is)(?:[\"']?(?:cmd|command|script)[\"']?)\s*:\s*"
-    r"(?P<value>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)"
+    r"(?i)(?<![\w$])(?:\"(?:cmd|command|script)\"|'(?:cmd|command|script)'|cmd|command|script)"
+    r"\s*(?P<colon>:)\s*"
+)
+JS_STRING_LITERAL_RE = re.compile(
+    r"(?s)\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`"
 )
 
 ENCRYPTED_RE = re.compile(r"\bgAAAAA[A-Za-z0-9_-]{40,}\b")
@@ -691,7 +696,9 @@ def extract_status(text: str, payload_status: Any = None) -> str:
 
 
 def looks_like_wrapper(text: str) -> bool:
-    return text.lstrip().casefold().startswith(WRAPPER_PREFIXES)
+    return text.lstrip().casefold().startswith(WRAPPER_PREFIXES) or bool(
+        re.match(r"\s*<subagent_notification(?:\s[^>]*|)>", text, re.IGNORECASE)
+    )
 
 
 def command_strings(text: str) -> list[str]:
@@ -706,8 +713,16 @@ def command_strings(text: str) -> list[str]:
             elif isinstance(value, list) and all(isinstance(item, str) for item in value):
                 commands.append(" ".join(value))
     if "tools.exec_command" in text.casefold():
+        code = javascript_code(text)
+        if "tools.exec_command" not in code.casefold():
+            return commands or [text]
         for match in JS_COMMAND_FIELD_RE.finditer(text):
-            literal = match.group("value")
+            if code[match.start("colon")] != ":":
+                continue
+            value = JS_STRING_LITERAL_RE.match(text, match.end())
+            if value is None:
+                continue
+            literal = value.group()
             if literal.startswith("`"):
                 commands.append(literal[1:-1])
                 continue
@@ -864,10 +879,69 @@ def is_transcript_reader(command: str) -> bool:
     return False
 
 
-def looks_like_history_query(text: str) -> bool:
-    if "*** begin patch" in text.casefold():
+def javascript_code(text: str) -> str:
+    # Preserve offsets while masking literals/comments, but retain template expressions.
+    code = [" "] * len(text)
+    stack: list[int | None] = [0]  # None: template text; positive: interpolation brace depth.
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if stack[-1] is None:
+            if char == "\\":
+                index += 2
+                continue
+            if char == "`":
+                stack.pop()
+            elif text.startswith("${", index):
+                stack.append(1)
+                index += 2
+                continue
+            index += 1
+            continue
+        if char in {"'", '"'}:
+            quote = char
+            index += 1
+            while index < len(text):
+                if text[index] == "\\":
+                    index += 2
+                elif text[index] == quote:
+                    index += 1
+                    break
+                else:
+                    index += 1
+            continue
+        if char == "`":
+            stack.append(None)
+        elif text.startswith("//", index) or text.startswith("/*", index):
+            is_line = text.startswith("//", index)
+            end = text.find("\n" if is_line else "*/", index + 2)
+            index = len(text) if end < 0 else end + (1 if is_line else 2)
+            continue
+        elif stack[-1] and char in "{}":
+            stack[-1] += 1 if char == "{" else -1
+            if stack[-1] == 0:
+                stack.pop()
+        else:
+            code[index] = char
+        index += 1
+    return "".join(code)
+
+
+def native_history_invocation(text: str) -> bool:
+    # Recognize static tools.NAME(...) calls, not aliases or dynamic property names.
+    if NATIVE_HISTORY_READER not in text:
         return False
-    for command in command_strings(text):
+    return re.search(r"\btools\." + NATIVE_HISTORY_READER + r"\s*\(", javascript_code(text)) is not None
+
+
+def looks_like_history_query(text: str) -> bool:
+    # Only raw patch input is exempt; quoted patch text can accompany a real query.
+    if text.lstrip().casefold().startswith("*** begin patch"):
+        return False
+    if root_json_object(text) is None and native_history_invocation(text):
+        return True
+    commands = command_strings(text)
+    for command in commands:
         lowered = command.casefold()
         if any(name in lowered for name in QUERY_SCRIPT_NAMES) and is_helper_invocation(command):
             return True
@@ -901,7 +975,10 @@ def make_record(
         **values,
     )
     record.handles = extract_handles(clean_text)
-    record.query_action = kind == "call" and looks_like_history_query(clean_text)
+    record.query_action = kind == "call" and (
+        record.name.rsplit(".", 1)[-1] == NATIVE_HISTORY_READER
+        or looks_like_history_query(clean_text)
+    )
     return record
 
 
@@ -1627,10 +1704,29 @@ def base_metadata(command: str, loaded: LoadedSession) -> dict[str, Any]:
         "command": command,
         "safe_records": len(loaded.records),
         "input_incomplete": loaded.incomplete,
+        "refinement_reasons": ["input_incomplete"] if loaded.incomplete else [],
         "malformed_lines": loaded.malformed_lines[:10],
         "invalid_utf8_lines": loaded.skipped_invalid_utf8[:10],
         "sanitization_incomplete_lines": sanitization_incomplete_lines[:10],
     }
+
+
+def query_filter_metadata(records: list[Record], query_lines: set[int]) -> dict[str, Any]:
+    # Count before term matching/pagination: excluded bodies cannot safely be searched.
+    count = sum(record.line in query_lines for record in records)
+    metadata: dict[str, Any] = {
+        "scope": "semantic_bounds_before_selection_and_pagination",
+        "body_omitted_records": count,
+        "mixed_call_evidence_may_be_omitted": bool(count),
+    }
+    if count:
+        metadata["warning"] = (
+            "History-query bodies are suppressed in this scope, including any task work "
+            "batched into the same call. This is not proof of a mixed call or a link to "
+            "selected results. Empty unpaired_call_ids does not prove a complete execution "
+            "chain. Keep history queries in separate tool calls."
+        )
+    return {"query_filter": metadata}
 
 
 def paginate_records(
@@ -1751,6 +1847,8 @@ def emit_bounded(payload: dict[str, Any], item_key: str, preserve_newest: bool) 
             return
         payload["output_limited"] = True
         payload["needs_refinement"] = True
+        if "output_limited" not in payload["refinement_reasons"]:
+            payload["refinement_reasons"].append("output_limited")
         if len(items) > 1:
             if preserve_newest:
                 items.pop(0)
@@ -1770,6 +1868,7 @@ def emit_bounded(payload: dict[str, Any], item_key: str, preserve_newest: bool) 
             "input_incomplete": True,
             "output_limited": True,
             "needs_refinement": True,
+            "refinement_reasons": ["input_incomplete", "output_limited"],
             "error": "Bounded metadata could not be projected safely",
         }
         write_json(render_json(fallback))
@@ -1787,7 +1886,7 @@ def command_outline(args: argparse.Namespace, loaded: LoadedSession) -> None:
             "total_candidates": len(records),
             "returned": len(page),
             "has_more": has_more,
-            "needs_refinement": loaded.incomplete or has_more,
+            "needs_refinement": loaded.incomplete,
             **cursor,
             "items": [outline_projection(record, args.preview_chars) for record in page],
         }
@@ -1805,6 +1904,7 @@ def command_slice(args: argparse.Namespace, loaded: LoadedSession) -> None:
     )
     components, query_lines = build_action_components(graph_records)
     del components
+    query_metadata = query_filter_metadata(records, query_lines)
     if not args.include_query_actions:
         records = [record for record in records if record.line not in query_lines]
     if args.kind:
@@ -1813,13 +1913,14 @@ def command_slice(args: argparse.Namespace, loaded: LoadedSession) -> None:
     records = [record for record in records if record.kind != "compaction"]
     page, has_more, cursor = paginate_records(records, args.direction, args.limit)
     payload = base_metadata("slice", loaded)
+    payload.update(query_metadata)
     payload.update(
         {
             "direction": args.direction,
             "total_candidates": len(records),
             "returned": len(page),
             "has_more": has_more,
-            "needs_refinement": loaded.incomplete or has_more,
+            "needs_refinement": loaded.incomplete,
             **cursor,
             "items": [
                 record_projection(
@@ -1839,6 +1940,7 @@ def action_candidate(
     terms: list[str],
     preview_chars: int,
     diagnostic_only: bool = False,
+    index_only: bool = False,
 ) -> dict[str, Any]:
     status, unpaired = component_status(component)
     query_component = diagnostic_only or any(record.query_action for record in component)
@@ -1862,7 +1964,7 @@ def action_candidate(
             matched_terms,
             diagnostic_only=query_component,
         )
-        for record in matching_records[:2]
+        for record in (matching_records[:2] if not index_only else [])
     ]
     references = [
         candidate_reference(record, diagnostic_only=query_component)
@@ -1904,6 +2006,7 @@ def message_candidate(record: Record, terms: list[str], preview_chars: int) -> d
 
 def command_search(args: argparse.Namespace, loaded: LoadedSession) -> None:
     records = filter_records(loaded.records, args)
+    semantic_records = records
     if args.cursor_before_line is not None:
         records = [record for record in records if record.line < args.cursor_before_line]
     component_records = filter_records(
@@ -1952,6 +2055,7 @@ def command_search(args: argparse.Namespace, loaded: LoadedSession) -> None:
                         terms,
                         args.preview_chars,
                         diagnostic_only=query_component,
+                        index_only=args.index_only,
                     ),
                 )
             )
@@ -1960,11 +2064,14 @@ def command_search(args: argparse.Namespace, loaded: LoadedSession) -> None:
             if record.kind not in {"user", "assistant"} or not record.text:
                 continue
             if matches(record.text):
+                candidate = message_candidate(record, terms, args.preview_chars)
+                if args.index_only:
+                    candidate["record"] = candidate_reference(record)
                 candidates.append(
                     (
                         record.line,
                         record.line,
-                        message_candidate(record, terms, args.preview_chars),
+                        candidate,
                     )
                 )
 
@@ -1973,14 +2080,16 @@ def command_search(args: argparse.Namespace, loaded: LoadedSession) -> None:
     page = candidates[: args.limit]
     has_more = total_matches > len(page)
     payload = base_metadata("search", loaded)
+    payload.update(query_filter_metadata(semantic_records, query_lines))
     payload.update(
         {
             "match": args.match,
+            "index_only": args.index_only,
             "terms": [redact_text(term) for term in terms],
             "total_matches": total_matches,
             "returned": len(page),
             "has_more": has_more,
-            "needs_refinement": loaded.incomplete or has_more,
+            "needs_refinement": loaded.incomplete,
             "next_cursor_before_line": (
                 min(item[0] for item in page) if has_more and page else None
             ),
@@ -2056,7 +2165,8 @@ def command_show(args: argparse.Namespace, loaded: LoadedSession) -> None:
         (
             record
             for record in selected.values()
-            if args.after_line is None or record.line > args.after_line
+            if (args.after_line is None or record.line > args.after_line)
+            and (not args.results_only or record.kind == "result")
         ),
         key=lambda record: record.line,
     )
@@ -2064,12 +2174,15 @@ def command_show(args: argparse.Namespace, loaded: LoadedSession) -> None:
     page = ordered[: args.limit]
     has_more = total_selected > len(page)
     payload = base_metadata("show", loaded)
+    payload.update(query_filter_metadata(filter_records(loaded.records, args), query_lines))
     payload.update(
         {
             "selected": total_selected,
+            "results_only": args.results_only,
+            "history_completeness": "unknown",
             "returned": len(page),
             "has_more": has_more,
-            "needs_refinement": loaded.incomplete or has_more,
+            "needs_refinement": loaded.incomplete,
             "items": [
                 record_projection(
                     record,
@@ -2182,6 +2295,10 @@ def build_parser() -> argparse.ArgumentParser:
     add_output_control(search, "search", "preview-chars", "Maximum characters per excerpt")
     search.add_argument("--include-query-actions", action="store_true")
     search.add_argument("--include-messages", action="store_true")
+    search.add_argument(
+        "--index-only", action="store_true",
+        help="Return candidate anchors and states without body excerpts; input is still scanned",
+    )
     search.set_defaults(handler=command_search)
 
     show = subparsers.add_parser("show", help="Expand selected safe records and related action chains")
@@ -2191,6 +2308,10 @@ def build_parser() -> argparse.ArgumentParser:
     show.add_argument("--handle", action="append", default=[])
     show.add_argument("--term", action="append", default=[])
     show.add_argument("--include-related", action="store_true")
+    show.add_argument(
+        "--results-only", action="store_true",
+        help="Project only results after related-chain selection; preserve chronological pagination",
+    )
     add_output_control(show, "show", "limit", "Maximum selected records per page")
     add_output_control(show, "show", "preview-chars", "Maximum characters per excerpt")
     show.set_defaults(handler=command_show)

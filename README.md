@@ -2,7 +2,7 @@
 
 [![Validate](https://github.com/totolstoy/rehydrate-codex-plugin/actions/workflows/validate.yml/badge.svg)](https://github.com/totolstoy/rehydrate-codex-plugin/actions/workflows/validate.yml)
 
-Current release: `0.4.4`.
+Current release: `0.4.5`.
 
 Rehydrate helps Codex continue a task accurately after context compaction. Codex's compacted context
 already carries the native summary and retained recent turns, so Rehydrate first lets the Agent
@@ -53,7 +53,7 @@ Download the ZIP attached to a GitHub release, extract it, and add the extracted
 local marketplace:
 
 ```bash
-codex plugin marketplace add /absolute/path/to/rehydrate-codex-plugin-0.4.4
+codex plugin marketplace add /absolute/path/to/rehydrate-codex-plugin-0.4.5
 codex plugin add rehydrate@rehydrate-marketplace
 ```
 
@@ -109,6 +109,128 @@ Use $rehydrate:rehydrate to recover relevant session history and recheck prior e
 Rehydrate does not load the complete session transcript by default, copy it into the prompt, create
 a sidecar task-state file, or replace Codex's native compacted summary. Recovery history is filtered
 and read selectively, while recovered conclusions stay in the current working context.
+
+### Native reads and targeted evidence in 0.4.5
+
+Use current context first. When available, Codex desktop `read_thread` can recover user messages,
+assistant progress, file changes, commands and exit codes. Do not reread established facts through
+both readers. Go directly to the helper for MCP result bodies, full async output, exact anchors,
+compaction boundaries, or the mandatory failure checkpoint. Native tools are optional; the helper
+remains usable without them. No App Server client or new installation dependency is introduced.
+
+In local read-only tests, native history omitted Blender MCP return bodies and early async command
+output, even with output inclusion enabled and `truncated=false`. These are observed limitations,
+not a guarantee about every Codex version. Native item IDs must not be assumed to equal transcript
+call IDs. Locate the corresponding action using its operation, target and distinctive text.
+
+#### Test environment and coverage
+
+The 0.4.5 comparison and regression checks were performed on **2026-09-18**. The local installation
+metadata below was checked afterward on the same day; it identifies the installed host and tools,
+not a separately verified backend service revision.
+
+| Component | Recorded version |
+|---|---|
+| Desktop host | `26.915.31029`, build `9771`; the installed bundle is `ChatGPT.app` and reports display name `ChatGPT` |
+| Embedded Codex CLI | `codex-cli 0.155.0-alpha.9`, resolved from that host bundle |
+| Native task-tool plugin | `codex-app-tools 0.1.4`; tested `read_thread` with `includeOutputs=true` |
+| Platform | macOS `26.5.1` (`25F80`), arm64 |
+| Validation Python | `3.12.14` |
+| Rehydrate under test | Local `release/0.4.5` source; installed plugin remained `0.4.4` |
+
+Versions were obtained from the host bundle's `Info.plist`, `codex --version`, structured
+`codex plugin list --json` output, `sw_vers`, and the validation interpreter's version output.
+
+| Check | Observed result |
+|---|---|
+| Native history reads | Messages, pagination, commands, exit codes and file changes were readable |
+| Blender MCP comparison | Native reads omitted result bodies for 12 sampled calls; the helper recovered the bodies of two selected calls |
+| Async command comparison | Three synthetic commands exposed missing early output in native history despite `truncated=false` |
+| 0.4.5 real-history smoke test | Index-only search retained four matching candidates; result-only expansion recovered the selected Blender return without repeating its command |
+| Query regression suite | 47 tests passed, including MCP results/redaction, async output, pagination and native-history echo exclusion |
+| Packaging and POSIX hook | Repository, plugin and skill validation passed; full-skill, missing-skill and whitespace-skill hook checks passed |
+
+These are bounded observations, not exhaustive compatibility claims. Windows hook execution and
+Python 3.10 execution were not tested locally. The 0.4.5 branch was not installed, and automatic
+activation after a real in-app compaction was not tested. Earlier August test environments below
+belong to historical findings and must not be attributed to this 0.4.5 comparison.
+
+#### Local verification on 2026-09-26
+
+A later local check used macOS arm64, embedded `codex-cli 0.155.0-alpha.16.4`, and Python `3.12.13`
+and `3.14.6`. It is separate from the September 18 native-history comparison above.
+
+| Target | Observed result |
+|---|---|
+| Installed cache, before the wrapped-patch repair | `0.4.5+codex.20260918142346` was installed and enabled; the existing 55 query tests and 6 hook tests passed |
+| Additional installed-hook probe | 14 checks passed: the 6 repository hook tests plus 8 launch/configuration/metadata checks, all targeting the installed copy |
+| Working tree, after the wrapped-patch repair | 60 query tests and 6 hook tests passed on each Python version, for 66 tests per interpreter; repository, plugin and diff checks also passed |
+
+The installed copy still reproduced the wrapped-patch regression despite passing its existing
+tests. The source repair added five regression groups covering 34 inputs across `search`, `slice`,
+default `show`, and `show --results-only`. That repaired helper was not reinstalled or published as
+part of this verification; source results must not be attributed to the installed copy.
+
+Windows hook execution, Python 3.10 execution, and automatic activation after a real in-app
+compaction remain unverified in this run. Direct hook startup and synthetic metadata checks do not
+prove that an existing App task has loaded the updated hook.
+
+The failure checkpoint remains mandatory even if the Agent does not remember any old decision:
+
+1. Locate the current failed call and use its line as an exclusive upper bound, including earlier
+   attempts since activation. If unresolved, fall back to the activation compaction with the narrower
+   scope disclosed; without either, exclude the current attempt explicitly.
+2. Run `search --index-only` with stable literal terms. This returns candidate anchors and states
+   without body excerpts; it reduces output, not the amount of input scanned.
+3. Expand relevant candidates only. Use `show --include-related --results-only` when calls are already
+   known and only result evidence is missing. Selection happens before result filtering and pagination,
+   so early and later async output records remain reachable in chronological order.
+4. Reuse the lookup only for the same operation, target and error-signature key since activation.
+   A complete zero-match query allows current-state diagnosis, but literal search cannot prove that
+   no relevant history exists. Refine incomplete output when it affects the decision.
+
+The new flags are opt-in and existing invocations retain their projections. Result-only output still
+uses safe field filtering and credential redaction. `history_completeness: "unknown"` on `show`
+distinguishes unknown original-history completeness from excerpt truncation, parser incompleteness,
+missing call/result mates and execution terminal state. A completed call is not task verification.
+
+Ordinary helper queries also exclude native history-read echoes for direct tool calls and static
+code-mode `tools.mcp__codex_app__read_thread(...)` calls, including template interpolations. This is
+not a full JavaScript parser: aliases and dynamically constructed tool names are not recognized.
+Keep history reads in dedicated calls and use the explicit static tool name.
+Only raw patch inputs receive the patch exemption; a patch marker inside a mixed script does not
+disable history-query filtering.
+Command examples in JavaScript strings, comments, or static template text, including wrapped
+`tools.apply_patch(...)` patch bodies, remain ordinary evidence when they are not executed.
+Actual history reads passed to `tools.exec_command`, executed inside `${...}`, or batched elsewhere
+in the same code-mode call still suppress that call and its results.
+
+`search`, `slice`, and `show` also return `query_filter`: the number of history-query records whose
+bodies are suppressed within the semantic query bounds, before selection, term matching and
+pagination. This count includes diagnostic-only records. It is conservative: it does not assert
+that a call was mixed or that omitted records belong to the selected execution chain. A mixed
+code-mode call can hide ordinary task work together with query echoes; the helper does not try to
+split arbitrary scripts or expose those bodies. Empty `unpaired_call_ids` only describes retained
+call/result pairs, not a complete execution chain. Keep history reads in their own tool calls.
+The warning does not set `needs_refinement`: paging cannot recover deliberately suppressed bodies.
+
+User-channel `<subagent_notification>` wrappers are excluded from both the lightweight outline and
+ordinary evidence, like other injected wrappers. They are not user instructions. Structured visible
+`agent_message` findings remain readable; mentioning the tag inside an ordinary request is allowed.
+
+Normal count-based pagination sets `has_more: true` with a continuation cursor, not
+`needs_refinement: true`. `refinement_reasons` is empty on clean pages, or contains
+`input_incomplete` / `output_limited` when parsing/sanitization or the byte budget needs attention.
+Truncated excerpts and incomplete references retain their own flags. More pages alone do not require
+narrowing the query; continue only when the remaining evidence matters.
+
+Resolve the installed source and Python once per activation and reuse them until a plugin update.
+Routine reads do not require help calls. After the resolved launcher, start with
+`outline --session-id ID`, or directly use `search --session-id ID --term TEXT --index-only` for a
+known question and `show --session-id ID --call-id CALL --include-related --results-only` for its
+selected result. Use `--transcript PATH` instead of session lookup when the hook supplies it.
+Only consult the relevant subcommand's help for unfamiliar options; each history query stays in
+its own tool call.
 
 ### Progressive history queries
 
@@ -198,7 +320,7 @@ graph, so deep backward pagination remains responsive.
 The complete compact-injected skill remains in the active model context until the next compaction.
 At that boundary, Codex replaces the context and `SessionStart(source=compact)` injects the current
 skill again. A per-tool hook is therefore not needed to keep Rehydrate active. The compact hook also
-emits `<rehydrate-runtime version="0.4.4" />` solely as a diagnostic identifier for the injected
+emits `<rehydrate-runtime version="0.4.5" />` solely as a diagnostic identifier for the injected
 version; no runtime handler consumes it.
 
 The unreleased `0.4.0` local experiment added a Bash `PostToolUse` reminder. Unified exec supplied
@@ -215,6 +337,8 @@ prerequisites. The skill also forbids pre-authoring an unexpected same-script re
 can return control to the model and the checkpoint can run.
 
 ## Observed plugin loading behavior
+
+This section records historical August tests, not a retest of 0.4.5 loading or activation.
 
 The following findings were verified with Codex desktop app `26.727.51351` (released
 `2026-08-01`), embedded `codex-cli 0.146.0-alpha.9.2`, on macOS arm64. They describe observed
@@ -319,6 +443,8 @@ irrelevant.
 
 ## Update
 
+For a Git-backed installation, refresh the marketplace snapshot and reinstall:
+
 ```bash
 codex plugin marketplace upgrade rehydrate-marketplace
 codex plugin add rehydrate@rehydrate-marketplace
@@ -332,9 +458,50 @@ After every update:
 3. Confirm that the hook is enabled and trusted.
 4. Start a new task before testing post-compaction activation.
 
-Version `0.4.4` does not change `hooks.json`; an already trusted `SessionStart` declaration may reuse
+Version `0.4.5` does not change `hooks.json`; an already trusted `SessionStart` declaration may reuse
 its existing trust without showing a new prompt. The App restart and new task are still required for
 reliable plugin and skill cache pickup.
+
+### Local-source updates
+
+A local checkout or extracted archive is separate from the installed plugin cache. Editing source
+files does not prove that the cached copy or an open task has loaded those changes.
+`marketplace upgrade` refreshes Git snapshots; it is not a local-source rebuild step.
+
+For local code changes, refresh the single `+codex.<cachebuster>` suffix before reinstalling, keeping
+the base release version intact. When using Codex's bundled Plugin Creator skill, use its
+`update_plugin_cachebuster.py` helper; that helper belongs to the skill, not this repository.
+Downloaded release archives should retain their published manifest version.
+
+Select the intended source root, especially after moving or renaming a directory, then reinstall
+and check the installed metadata:
+
+```bash
+codex plugin marketplace add "/absolute/path/to/rehydrate-codex-plugin-0.4.5"
+codex plugin add rehydrate@rehydrate-marketplace
+codex plugin list --json
+```
+
+For `rehydrate@rehydrate-marketplace`, check `installed`, `enabled`, `version`, `source.path`, and
+`marketplaceSource.source`. The source path should identify the intended `plugins/rehydrate`
+directory, and the marketplace source should identify its repository or extracted root. Also check
+the `Installed plugin root` reported by installation and compare changed cached files with source:
+a matching version label alone does not prove byte identity. Do not edit the cache directly. Follow
+the App restart and new-task steps above after reinstalling.
+
+#### Conflicting local copies
+
+In local tests on **2026-09-26** with embedded `codex-cli 0.155.0-alpha.16.4`, an older project and a
+newer checkout both declared `rehydrate-marketplace` with the relative source `./plugins/rehydrate`.
+Installing 0.4.5 succeeded, but later project-scoped plugin discovery from the older project replaced
+the cache with 0.4.4. The control using the newer project retained 0.4.5. This is an observed host
+behavior, not a stable Codex API guarantee.
+
+Avoid using old and new copies as active App projects under the same marketplace identity. Open the
+intended newer root as the App project and start a new task; changing a terminal's working directory
+does not change an existing task's project root. Folder names alone are not marketplace identities:
+after a move or rename, verify the registered source and installed cache instead of assuming the
+rename refreshed them.
 
 ## Uninstall
 
@@ -385,6 +552,7 @@ Repository layout:
 plugins/rehydrate/
 tests/validate.py
 tests/test_query_session.py
+tests/test_compact_hook.py
 ```
 
 Run the repository checks with Python and PyYAML installed:
@@ -392,8 +560,14 @@ Run the repository checks with Python and PyYAML installed:
 ```bash
 python3 tests/validate.py
 python3 tests/test_query_session.py
+python3 tests/test_compact_hook.py
 sh -n plugins/rehydrate/scripts/rehydrate-on-compact.sh
 ```
+
+Hook tests use the configured launch command and require at least 3 KiB of metadata headroom within
+the repository's 16,000-byte injection budget. They cover long and Unicode paths, the reserve boundary,
+CRLF skill files and fallback loading on the native CI platform. This does not bound arbitrary host
+metadata or replace a real in-app compaction test.
 
 ## License
 

@@ -16,6 +16,12 @@ instead of using a cached path from an older task.
 
 ## Data used
 
+Version 0.4.5 may use available Codex native history tools for ordinary recall within the authorized
+session. Those reads follow Codex permissions and data handling; the Python helper still performs no
+network requests. Missing MCP result bodies, full async output and mandatory failure lookups go
+directly to the helper. `search --index-only` omits body excerpts, while `show --results-only` omits
+command bodies after selecting related records. Neither option bypasses sanitization or writes state.
+
 After Codex compacts a task, the activation hook receives the `SessionStart` metadata supplied by Codex and
 injects the bundled skill instructions into the new context. It does not expose the installation
 path in that context. The skill may then read selected records across the current task's locally
@@ -63,6 +69,12 @@ verified success. A lookup may be reused only for the same key after it has been
 activation. A deliberate probe is exempt only when its negative result is an expected, accepted
 branch with a predefined interpretation and next step. Repeated failures with the same key do not
 cause repeated scans.
+
+This first lookup does not depend on remembering an old decision. Its preferred exclusive upper bound
+is the current failed call, so earlier attempts since activation remain searchable. An unresolved
+boundary falls back to the activation compaction with its narrower scope disclosed, or explicitly
+excludes the current attempt when neither anchor exists. Literal zero-match searches do not prove
+absence of relevant history, and untruncated excerpts do not prove complete original history.
 
 Rehydrate excludes hidden reasoning, reasoning summaries, encrypted content, developer and runtime
 wrappers, nested `replacement_history`, common credential forms, and unrelated sensitive data. The
