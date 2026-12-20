@@ -4,6 +4,18 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### 0.5.0
+
+- Restrict automatic recovery to earlier windows, including failure checks. Expose the exclusive
+  cutoff and a manual `--scope all` compatibility option. Handle window resets without a summary.
+- Add `recall --turn-id` via stable Codex App Server pages with a bounded JSONL fallback.
+- Search for earlier successful commands by operation and target, then verify results and rollbacks.
+- Read missing result fragments by overlap, offset, range or tail after redaction. Skip unrelated
+  output bodies on these reads. Reuse action components when expanding related results.
+- Add `outline --windows` and compact the injected and fallback instructions for both platforms.
+- Keep local evidence reads available when the native adapter is missing. Reject ambiguous call
+  pairs and quoted log exit codes when selecting working methods.
+
 ## 0.4.5 - 2026-09-26
 
 - Restrict patch exemptions to raw patch inputs so mixed history-reader calls still suppress echoes.

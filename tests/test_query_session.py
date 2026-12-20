@@ -190,8 +190,10 @@ class QuerySessionTests(unittest.TestCase):
         return transcript
 
     def run_query_on(self, transcript, *args, env=None):
+        # Legacy fixtures exercise the low-level reader across the whole session.
+        # Default post-compaction behavior has separate coverage in test_recovery.py.
         result = subprocess.run(
-            [sys.executable, str(QUERY), *args, "--transcript", str(transcript)],
+            [sys.executable, str(QUERY), *args, "--scope", "all", "--transcript", str(transcript)],
             text=True,
             encoding="utf-8",
             capture_output=True,
@@ -555,7 +557,7 @@ class QuerySessionTests(unittest.TestCase):
             check=True,
         ).stdout
         self.assertIn(
-            "query_session.py <outline|slice|search|show>",
+            "query_session.py <outline|recall|slice|search|show>",
             root_help,
         )
         self.assertIn("not separate *_session.py files", root_help)

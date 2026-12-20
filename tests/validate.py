@@ -29,7 +29,7 @@ manifest = load_json(PLUGIN / ".codex-plugin" / "plugin.json")
 assert manifest["name"] == "rehydrate"
 assert re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", manifest["version"])
 release_version = manifest["version"].split("+", 1)[0]
-assert release_version == "0.4.5"
+assert release_version == "0.5.0"
 assert manifest["license"] == "MIT"
 assert manifest["skills"] == "./skills/"
 assert manifest["repository"].startswith("https://github.com/")
@@ -118,15 +118,16 @@ for phrase in (
     "scripts/query_session.py",
     "codex plugin list --json",
     "positional subcommands",
-    "never replace its basename",
-    "outline_session.py",
-    "slice_session.py",
-    "search_session.py",
-    "show_session.py",
-    "outline 24/1..64",
-    "slice 24/1..32",
-    "search 4/1..12",
-    "show 8/1..12",
+    "never query the current window",
+    "thread/turns/list",
+    "thread/items/list",
+    "recall --turn-id",
+    "--successful --term operation --term target",
+    "--before-text",
+    "--occurrence",
+    "--tail",
+    "never splice separate attempts",
+    "no prior history",
     "values above a cap are capped",
     "omit both controls initially",
     "dedicated tool call",
@@ -149,8 +150,7 @@ for phrase in (
     "do not raise page or preview limits for initial exploration",
     "next_cursor_before_line",
     "--cursor-before-line",
-    "exclusive upper bound",
-    "do not self-match",
+    "only prior windows",
     "history-query calls and their echoed output",
     "do not query the transcript merely to retrieve those recent requests again",
     "30-second yield",
@@ -165,7 +165,7 @@ for phrase in (
     "--include-related --results-only",
     "do not require remembering an old decision",
     "history_completeness: unknown",
-    "current failure's call line",
+    "exit zero only identifies a candidate",
     "read_thread",
 ):
     assert phrase in skill_lower, f"Missing skill contract: {phrase}"
@@ -205,6 +205,9 @@ assert sorted(path.name for path in (PLUGIN / "scripts").glob("*_session.py")) =
 ]
 query_text = query_helper.read_text(encoding="utf-8")
 for phrase in (
+    "def command_recall",
+    "def prior_boundary",
+    "def result_fragment",
     "def command_outline",
     "def command_slice",
     "def command_search",
@@ -227,6 +230,10 @@ for phrase in (
     "not separate *_session.py files",
 ):
     assert phrase in query_text, f"Query helper missing contract: {phrase}"
+native = (PLUGIN / "scripts" / "codex_history.py").read_text(encoding="utf-8")
+assert '"experimentalApi": False' in native
+assert '"thread/turns/list"' in native and '"thread/items/list"' in native
+assert '"thread/resume"' not in native and '"turn/start"' not in native
 assert "requests." not in query_text
 assert "urllib" not in query_text
 assert "--recent-requests" not in query_text
@@ -300,8 +307,8 @@ for script in ("rehydrate-on-compact.sh", "rehydrate-on-compact.ps1"):
     assert "posttooluse" not in script_text.lower()
     assert "post-tool-checkpoint" not in script_text.lower()
     for policy in ("search --index-only", "--results-only", "no old decision is remembered",
-                   "current failed call line", "truncated=false", "native tools are unavailable"):
-        assert policy in script_text, f"Missing 0.4.5 fallback policy in {script}: {policy}"
+                   "Never query the current window", "--successful", "--before-text", "recall --turn-id", "truncated=false", "native tools are unavailable"):
+        assert policy in script_text, f"Missing 0.5.0 fallback policy in {script}: {policy}"
 
 assert "${PLUGIN_ROOT:-}" in (PLUGIN / "scripts" / "rehydrate-on-compact.sh").read_text(encoding="utf-8")
 assert "$env:PLUGIN_ROOT" in (PLUGIN / "scripts" / "rehydrate-on-compact.ps1").read_text(encoding="utf-8")
@@ -384,14 +391,14 @@ readme = (ROOT / "README.md").read_text(encoding="utf-8")
 readme_search = re.sub(r"\s+", " ", readme)
 changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
 assert f"rehydrate-codex-plugin-{release_version}" in readme
-assert f"## {release_version} -" in changelog
+assert f"### {release_version}\n" in changelog or f"## {release_version} -" in changelog
 assert "## Unreleased" in changelog
 assert "native compacted summary and retained recent turns" in changelog
 assert "most recent meaningful segment is relevant but insufficient" in changelog
 assert "lightweight structural scan" in changelog
 assert "continue to terminal status" in changelog
 for phrase in (
-    "Current release: `0.4.5`.",
+    f"This branch targets `{release_version}`.",
     "final meaningful pre-compaction work segment",
     "latest genuine user message before the compaction boundary",
     "native compacted summary and retained recent turns",
@@ -430,7 +437,7 @@ for phrase in (
     "5.2 MB",
     "73` entries",
     "Page sizes and preview lengths are output controls",
-    "query_session.py\" <outline|slice|search|show>",
+    "query_session.py\" <outline|recall|slice|search|show>",
     "positional subcommands",
     "Values above a cap are capped",
     "80..2000",

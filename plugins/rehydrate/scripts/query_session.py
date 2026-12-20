@@ -11,11 +11,29 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime
+from itertools import islice
 from pathlib import Path
 from typing import Any, Iterable
+
+if __name__ == "__main__":
+    # An installed plugin may be on a read-only volume.
+    sys.dont_write_bytecode = True
+
+try:
+    if not Path(__file__).with_name("codex_history.py").is_file():
+        raise ImportError
+    from codex_history import NativeUnavailable, read_turn
+except ImportError:
+    # Keep the standalone JSONL helper usable in a partial or older installation.
+    class NativeUnavailable(Exception):
+        pass
+
+    def read_turn(*_args: Any) -> list[dict[str, Any]]:
+        raise NativeUnavailable("adapter_unavailable")
 
 
 VISIBLE_BLOCK_TYPES = {"input_text", "output_text", "text"}
@@ -83,9 +101,10 @@ MAX_SEARCH_TERMS = 8
 MAX_TERM_CHARS = 256
 MAX_SANITIZE_DEPTH = 64
 QUERY_SCRIPT_NAMES = ("query_session.py", "query-session.py")
-QUERY_COMMANDS = ("outline", "slice", "search", "show")
+QUERY_COMMANDS = ("outline", "slice", "search", "show", "recall")
 NATIVE_HISTORY_READER = "mcp__codex_app__read_thread"
 OUTPUT_CONTROL_CONTRACTS = {
+    "recall": {"limit": (1, 12, 32), "preview-chars": (40, 240, 500)},
     "outline": {"limit": (1, 24, 64), "preview-chars": (40, 120, 320)},
     "slice": {"limit": (1, 24, 32), "preview-chars": (40, 240, 500)},
     "search": {"limit": (1, 4, 12), "preview-chars": (40, 160, 400)},
@@ -234,7 +253,6 @@ SECRET_TEXT_MARKERS = (
     "privatekey",
     "userpwd",
 )
-EXIT_CODE_RE = re.compile(r"(?i)[\"']?exit_code[\"']?\s*[:=]\s*(-?[0-9]+)")
 WHITESPACE_RE = re.compile(r"\s+")
 RUNNING_STATUSES = {
     "in_progress",
@@ -292,6 +310,7 @@ class LoadedSession:
     records: list[Record]
     malformed_lines: list[int]
     skipped_invalid_utf8: list[int]
+    history_end: int | None = None
 
     @property
     def incomplete(self) -> bool:
@@ -596,6 +615,9 @@ def extract_handles(text: str) -> list[str]:
     for pattern in CELL_HANDLE_RES:
         handles.update(f"cell:{match}" for match in pattern.findall(text))
     handles.update(f"session:{match}" for match in SESSION_HANDLE_RE.findall(text))
+    native = re.search(r"(?m)^Process running with session ID (\d+)\r?$", text)
+    if native:
+        handles.add(f"session:{native[1]}")
     return sorted(handles)
 
 
@@ -605,7 +627,7 @@ def root_json_object(text: str) -> dict[str, Any] | None:
         return None
     try:
         value = json.loads(stripped)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return None
     return value if isinstance(value, dict) else None
 
@@ -648,9 +670,9 @@ def extract_call_status(text: str, payload_status: Any = None) -> str:
 
 
 def extract_status(text: str, payload_status: Any = None) -> str:
-    status = canonical_status(payload_status)
-    if status:
-        return status
+    envelope = canonical_status(payload_status)
+    if envelope in {"failed", "running"}:
+        return envelope
 
     root = root_json_object(text)
     if root is not None:
@@ -668,8 +690,16 @@ def extract_status(text: str, payload_status: Any = None) -> str:
             and "wall_time_seconds" in root
         ):
             return "running"
-        return ""
+        return envelope
 
+    # Native exec_command envelopes carry the process result before the output body.
+    # A quoted exit code inside a tool log must not turn a failed command into a success.
+    process = re.match(
+        r"\A(?:Chunk ID: [^\r\n]*\r?\n)?(?:Wall time: [^\r\n]*\r?\n)?"
+        r"Process (?:exited with code (-?\d+)|running with session ID (\d+))(?:\r?\n|$)", text
+    )
+    if process:
+        return f"exit:{process[1]}" if process[1] is not None else "running"
     lowered = text.casefold()
     if "script running with cell id" in lowered:
         return "running"
@@ -678,11 +708,16 @@ def extract_status(text: str, payload_status: Any = None) -> str:
         or ("chunk_id" in lowered and "wall_time_seconds" in lowered)
     ):
         return "running"
-    script_completed = "script completed" in lowered
+    # A code-mode completion may contain several tool logs. Only accept the
+    # exit code when the entire body is one structured process result.
+    header, _, body = text.partition("\n")
+    script_completed = header.strip().casefold() == "script completed"
     if script_completed:
-        exit_codes = EXIT_CODE_RE.findall(text)
-        if exit_codes:
-            return f"exit:{exit_codes[-1]}"
+        process_result = root_json_object(body)
+        if process_result is not None:
+            exit_code = normalized_exit_code(process_result.get("exit_code"))
+            if exit_code is not None:
+                return f"exit:{exit_code}"
     if (
         "error:" in lowered
         or "traceback (most recent call last)" in lowered
@@ -692,7 +727,7 @@ def extract_status(text: str, payload_status: Any = None) -> str:
         return "failed"
     if script_completed:
         return "completed"
-    return ""
+    return envelope
 
 
 def looks_like_wrapper(text: str) -> bool:
@@ -775,7 +810,7 @@ def is_helper_invocation(command: str) -> bool:
             for index, token in enumerate(tokens[:-1])
             if basename(token) in QUERY_SCRIPT_NAMES
             and tokens[index + 1].strip("\"'").casefold()
-            in {"outline", "search", "show", "slice"}
+            in QUERY_COMMANDS
         ]
         if not script_indexes:
             continue
@@ -1009,7 +1044,7 @@ def parse_response_item(
         )
     if payload_type == "agent_message":
         raw_text = visible_blocks(payload.get("content"))
-        if not raw_text:
+        if not raw_text or looks_like_wrapper(raw_text):
             return None
         return make_record(
             line_number,
@@ -1069,6 +1104,15 @@ def response_item_closes_compaction_mirror(payload: dict[str, Any]) -> bool:
             return True
         return bool(raw_text and not looks_like_wrapper(raw_text))
     return True
+
+
+def closes_compaction_mirror(kind: Any, body: dict[str, Any]) -> bool:
+    if kind == "response_item":
+        return response_item_closes_compaction_mirror(body)
+    if kind == "event_msg" and body.get("type") in ("user_message", "agent_message"):
+        text = body.get("message")
+        return isinstance(text, str) and bool(text.strip()) and not looks_like_wrapper(text)
+    return False
 
 
 def parse_event_message(
@@ -1216,201 +1260,161 @@ def remove_synthesized_precompaction_assistant(
     return [record for record in records if record.line not in removed_lines]
 
 
-def deduplicate_boundaries(records: list[Record]) -> list[Record]:
-    return [record for record in records if record.status != "boundary-mirror"]
+@dataclass
+class Boundary:
+    line: int
+    turn_id: str = ""
+    # Number of compact markers in this turn, for native forward traversal.
+    in_turn: int = 0
+    completed: set[str] = field(default_factory=set)
+    thread_id: str = ""
+    summaries: list[str] = field(default_factory=list)
 
 
-def load_session(path: Path) -> LoadedSession:
-    records: list[Record] = []
-    malformed_lines: list[int] = []
-    skipped_invalid_utf8: list[int] = []
-    window = 0
-    last_compacted_line: int | None = None
-    compaction_mirror_open = False
-    compaction_summaries: list[tuple[int, int, str]] = []
+def prior_boundary(path: Path, *, navigation: bool = False) -> Boundary:
+    """Find a structural cutoff. Never parse current tool output as evidence.
 
-    with path.open("rb") as handle:
-        for line_number, raw_line in enumerate(handle, start=1):
-            try:
-                text_line = raw_line.decode("utf-8")
-            except UnicodeDecodeError:
-                skipped_invalid_utf8.append(line_number)
+    A context_compacted event following a top-level compacted record can be its
+    mirror. Use the earlier marker unless real work has intervened. Only native
+    navigation needs turn lifecycle metadata. No cutoff means an empty prefix.
+    """
+    boundary = Boundary(0)
+    active = thread_id = ""
+    completed: set[str] = set()
+    summaries: list[str] = []
+    in_turn = 0
+    mirror = False
+    with path.open("rb") as stream:
+        for number, raw in enumerate(stream, 1):
+            is_marker = b'"compacted"' in raw or b'"context_compacted"' in raw
+            lifecycle = navigation and any(key in raw for key in (
+                b'"task_started"', b'"task_complete"', b'"turn_context"', b'"session_meta"'
+            ))
+            if not (is_marker or lifecycle or mirror):
                 continue
-            if not text_line.strip():
-                continue
             try:
-                item = json.loads(text_line)
-            except (json.JSONDecodeError, RecursionError):
-                malformed_lines.append(line_number)
+                item = json.loads(raw)
+            except (UnicodeDecodeError, ValueError, RecursionError):
                 continue
             if not isinstance(item, dict):
-                malformed_lines.append(line_number)
                 continue
-
-            item_type = item.get("type")
-            timestamp = str(item.get("timestamp", ""))
-            payload = item.get("payload")
-            if not isinstance(payload, dict):
-                payload = {}
-
-            if item_type == "compacted":
-                compacted_message = payload.get("message")
-                if isinstance(compacted_message, str):
-                    compaction_summaries.append(
-                        (line_number, window, redact_text(compacted_message).strip())
-                    )
-                window += 1
-                last_compacted_line = line_number
-                compaction_mirror_open = True
-                records.append(
-                    make_record(
-                        line_number,
-                        timestamp,
-                        "compaction",
-                        "compacted",
-                        payload=payload,
-                        window=window,
-                        status="boundary",
-                    )
-                )
-                continue
-            if item_type == "event_msg" and payload.get("type") == "context_compacted":
-                mirrored = (
-                    last_compacted_line is not None
-                    and compaction_mirror_open
-                    and line_number > last_compacted_line
-                )
-                if not mirrored:
-                    window += 1
-                records.append(
-                    make_record(
-                        line_number,
-                        timestamp,
-                        "compaction",
-                        "event_msg.context_compacted",
-                        payload=payload,
-                        window=window,
-                        status="boundary-mirror" if mirrored else "boundary-fallback",
-                    )
-                )
-                last_compacted_line = None
-                compaction_mirror_open = False
-                continue
-            if item_type == "response_item":
-                record = parse_response_item(line_number, timestamp, payload, window)
-                if record is not None:
-                    records.append(record)
-                if record is not None or response_item_closes_compaction_mirror(payload):
-                    compaction_mirror_open = False
-                continue
-            if item_type == "event_msg":
-                record = parse_event_message(line_number, timestamp, payload, window)
-                if record is not None:
-                    records.append(record)
-                    compaction_mirror_open = False
-
-    records = merge_visible_messages(records)
-    records = remove_synthesized_precompaction_assistant(records, compaction_summaries)
-    records = deduplicate_boundaries(records)
-    return LoadedSession(records, malformed_lines, skipped_invalid_utf8)
+            kind = item.get("type")
+            body = item.get("payload")
+            if not isinstance(body, dict):
+                body = {}
+            event = body.get("type") if kind == "event_msg" else None
+            if navigation:
+                if kind == "session_meta" and isinstance(body.get("id"), str):
+                    thread_id = body["id"]
+                turn = body.get("turn_id")
+                if isinstance(turn, str) and turn:
+                    if event == "task_started" or kind == "turn_context":
+                        if turn != active:
+                            active, in_turn = turn, 0
+                    elif event == "task_complete":
+                        completed.add(turn)
+                        if active == turn:
+                            active, in_turn = "", 0
+            if kind == "compacted" or event == "context_compacted":
+                if event == "context_compacted" and mirror:
+                    mirror = False
+                    continue
+                mirror = kind == "compacted"
+                in_turn += 1
+                if navigation and mirror and isinstance(body.get("message"), str):
+                    summaries.append(redact_text(body["message"]).strip())
+                boundary = Boundary(number, active, in_turn, set(completed), thread_id, summaries)
+            elif mirror and closes_compaction_mirror(kind, body):
+                mirror = False
+    return boundary
 
 
-def load_outline(path: Path) -> LoadedSession:
-    """Read outline records without expanding the complete action graph."""
+def load_session(path: Path, *, history_end: int | None = None, outline: bool = False,
+                 result_line: int | None = None) -> LoadedSession:
+    """Load the prefix through the cutoff only to suppress a mirrored compact summary."""
     records: list[Record] = []
-    malformed_lines: list[int] = []
-    skipped_invalid_utf8: list[int] = []
+    malformed: list[int] = []
+    invalid: list[int] = []
     window = 0
-    last_compacted_line: int | None = None
-    compaction_mirror_open = False
-
+    active_turn = ""
+    mirror = False
+    cutoff_confirmed = not history_end
+    summaries: list[tuple[int, int, str]] = []
     with path.open("rb") as handle:
-        for line_number, raw_line in enumerate(handle, start=1):
+        for line, raw in enumerate(islice(handle, history_end), 1):
+            if not raw.strip():
+                continue
             try:
-                text_line = raw_line.decode("utf-8")
+                item = json.loads(raw.decode("utf-8"))
             except UnicodeDecodeError:
-                skipped_invalid_utf8.append(line_number)
+                invalid.append(line)
                 continue
-            if not text_line.strip():
-                continue
-            try:
-                item = json.loads(text_line)
-            except (json.JSONDecodeError, RecursionError):
-                malformed_lines.append(line_number)
+            except (ValueError, RecursionError):
+                malformed.append(line)
                 continue
             if not isinstance(item, dict):
-                malformed_lines.append(line_number)
+                malformed.append(line)
                 continue
-
-            item_type = item.get("type")
-            timestamp = str(item.get("timestamp", ""))
-            payload = item.get("payload")
-            if not isinstance(payload, dict):
-                payload = {}
-
-            if item_type == "compacted":
+            kind = item.get("type")
+            stamp = str(item.get("timestamp", ""))
+            body = item.get("payload")
+            if not isinstance(body, dict):
+                body = {}
+            event = body.get("type") if kind == "event_msg" else None
+            if kind == "turn_context" or event == "task_started":
+                turn = body.get("turn_id")
+                active_turn = turn if isinstance(turn, str) else ""
+            elif event == "task_complete":
+                active_turn = ""
+            if kind == "compacted" or (kind == "event_msg" and body.get("type") == "context_compacted"):
+                if kind == "event_msg" and mirror:
+                    mirror = False
+                    continue
+                mirror = kind == "compacted"
+                if line == history_end:
+                    cutoff_confirmed = True
+                if mirror and not outline and isinstance(body.get("message"), str):
+                    summaries.append((line, window, redact_text(body["message"]).strip()))
                 window += 1
-                last_compacted_line = line_number
-                compaction_mirror_open = True
-                records.append(
-                    make_record(
-                        line_number,
-                        timestamp,
-                        "compaction",
-                        "compacted",
-                        payload=payload,
-                        window=window,
-                        status="boundary",
-                    )
-                )
+                if line != history_end:
+                    records.append(make_record(
+                        line, stamp, "compaction", "compacted" if mirror else "event_msg.context_compacted",
+                        payload=body, window=window, status="boundary" if mirror else "boundary-fallback",
+                    ))
                 continue
-
-            if item_type == "event_msg" and payload.get("type") == "context_compacted":
-                mirrored = (
-                    last_compacted_line is not None
-                    and compaction_mirror_open
-                    and line_number > last_compacted_line
-                )
-                if not mirrored:
-                    window += 1
-                records.append(
-                    make_record(
-                        line_number,
-                        timestamp,
-                        "compaction",
-                        "event_msg.context_compacted",
-                        payload=payload,
-                        window=window,
-                        status="boundary-mirror" if mirrored else "boundary-fallback",
-                    )
-                )
-                last_compacted_line = None
-                compaction_mirror_open = False
-                continue
-
-            if item_type == "response_item":
-                payload_type = payload.get("type")
-                if payload_type == "message" and payload.get("role") == "user":
-                    record = parse_response_item(line_number, timestamp, payload, window)
-                    if record is not None:
-                        records.append(record)
-                if response_item_closes_compaction_mirror(payload):
-                    compaction_mirror_open = False
-                continue
-
-            if item_type == "event_msg" and payload.get("type") in {
-                "user_message",
-                "agent_message",
-            }:
-                record = parse_event_message(line_number, timestamp, payload, window)
-                if record is not None:
-                    if record.kind == "user":
-                        records.append(record)
-                    compaction_mirror_open = False
-
+            if line == history_end:
+                # Never turn a changed or partially rewritten cutoff into evidence.
+                return LoadedSession([], [line], [], history_end)
+            if mirror and closes_compaction_mirror(kind, body):
+                mirror = False
+            record = None
+            if kind == "response_item":
+                # A fragment needs the selected result and call-side query guards.
+                # Skip sanitizing unrelated long result bodies or building their graph.
+                if result_line is not None:
+                    if line == result_line or body.get("type") in ("function_call", "custom_tool_call"):
+                        record = parse_response_item(line, stamp, body, window)
+                elif not outline or (body.get("type") == "message" and body.get("role") == "user"):
+                    record = parse_response_item(line, stamp, body, window)
+            elif kind == "event_msg" and result_line is None:
+                record = parse_event_message(line, stamp, body, window)
+            if record is not None:
+                if not record.turn_id:
+                    record.turn_id = active_turn
+                if not outline or record.kind == "user":
+                    records.append(record)
+    if not cutoff_confirmed:
+        return LoadedSession([], [history_end], invalid, history_end)
+    if result_line is not None:
+        return LoadedSession(records, malformed, invalid, history_end)
     records = merge_visible_messages(records)
-    records = deduplicate_boundaries(records)
-    return LoadedSession(records, malformed_lines, skipped_invalid_utf8)
+    if summaries:
+        records = remove_synthesized_precompaction_assistant(records, summaries)
+    return LoadedSession(records, malformed, invalid, history_end)
+
+
+def load_outline(path: Path, *, history_end: int | None = None) -> LoadedSession:
+    return load_session(path, history_end=history_end, outline=True)
 
 
 def resolve_transcript(transcript: str | None, session_id: str | None) -> Path:
@@ -1523,10 +1527,11 @@ def build_action_components(records: list[Record]) -> tuple[list[list[Record]], 
             active_windows = {record.window for record in active_records}
             current_windows = {actions[index].window for index in current_indexes}
             active_state, _ = component_status(active_records)
-            joins_active_chain = bool(active_windows.intersection(current_windows)) or (
-                active_state in {"running", "unpaired"}
-                and explicit_continuation(current_indexes, handle)
-            )
+            continuation = explicit_continuation(current_indexes, handle)
+            joins_active_chain = (
+                bool(active_windows.intersection(current_windows))
+                and (continuation or active_state in {"running", "unpaired"})
+            ) or (active_state in {"running", "unpaired"} and continuation)
             if joins_active_chain:
                 union.union(base_groups[active_roots[0]][0], current_indexes[0])
                 active_roots.append(root)
@@ -1577,6 +1582,27 @@ def component_status(component: list[Record]) -> tuple[str, list[str]]:
             return "running", unpaired
         return "completed-unverified", unpaired
     return "unpaired", unpaired
+
+
+def successful_execution(component: list[Record]) -> bool:
+    """Require an ordered, unambiguous call/result chain with a terminal success."""
+    if not component or component[-1].kind != "result" or component[-1].status not in {"exit:0", "succeeded"}:
+        return False
+    pending: set[str] = set()
+    seen: set[str] = set()
+    for record in component:
+        if not record.call_id or record.input_incomplete or record.status == "failed":
+            return False
+        if record.kind == "call":
+            if record.call_id in seen:
+                return False
+            pending.add(record.call_id)
+            seen.add(record.call_id)
+        else:
+            if record.call_id not in pending or (record.status.startswith("exit:") and record.status != "exit:0"):
+                return False
+            pending.remove(record.call_id)
+    return not pending
 
 
 def excerpt(text: str, max_chars: int, terms: list[str] | None = None) -> tuple[str, bool]:
@@ -1703,6 +1729,9 @@ def base_metadata(command: str, loaded: LoadedSession) -> dict[str, Any]:
     return {
         "command": command,
         "safe_records": len(loaded.records),
+        "scope": "all" if loaded.history_end is None else "prior",
+        "history_before_line": loaded.history_end,
+        "boundary_found": bool(loaded.history_end) if loaded.history_end is not None else None,
         "input_incomplete": loaded.incomplete,
         "refinement_reasons": ["input_incomplete"] if loaded.incomplete else [],
         "malformed_lines": loaded.malformed_lines[:10],
@@ -1744,6 +1773,9 @@ def paginate_records(
 
 
 def item_cursor_line(item: dict[str, Any], mode: str) -> int | None:
+    if mode == "after" and "user_messages" in item:
+        # A window row starts at its first anchor but can cover many user turns.
+        return item.get("last_user_line", item["line"])
     keys = (
         ("anchor_line", "line", "start_line")
         if mode == "before"
@@ -1770,6 +1802,9 @@ def cursor_mode(payload: dict[str, Any]) -> str | None:
 
 
 def refresh_cursor(payload: dict[str, Any], items: list[dict[str, Any]]) -> None:
+    if payload.get("command") == "recall" and payload.get("has_more"):
+        payload["next_skip"] = payload["skip"] + len(items)
+        return
     mode = cursor_mode(payload)
     if not payload.get("has_more") or not items or mode is None:
         return
@@ -1875,9 +1910,122 @@ def emit_bounded(payload: dict[str, Any], item_key: str, preserve_newest: bool) 
         return
 
 
+def native_projection(item: dict[str, Any], preview: int) -> dict[str, Any] | None:
+    """Allowlist visible text, commands and paths. No raw RPC objects or tool bodies."""
+    kind = item.get("type")
+    entry: dict[str, Any] = {}
+    if kind == "userMessage":
+        text = visible_blocks(item.get("content"))
+        entry["kind"] = "user"
+    elif kind == "agentMessage":
+        text = item.get("text")
+        entry["kind"] = "assistant"
+    elif kind == "commandExecution":
+        text = item.get("command")
+        if not isinstance(text, str) or looks_like_history_query(text):
+            return None
+        entry["kind"] = "command"
+        code = normalized_exit_code(item.get("exitCode"))
+        if code is not None:
+            entry["exit_code"] = code
+    elif kind == "fileChange" and isinstance(item.get("changes"), list):
+        text = "\n".join(c["path"] for c in item["changes"]
+                         if isinstance(c, dict) and isinstance(c.get("path"), str))
+        entry["kind"] = "file_change"
+    else:
+        return None
+    if not isinstance(text, str) or not text.strip() or looks_like_wrapper(text):
+        return None
+    if isinstance(item.get("id"), str):
+        entry["item_id"] = redact_text(item["id"])[:256]
+    entry["excerpt"], entry["excerpt_truncated"] = excerpt(redact_text(text), preview)
+    return entry
+
+
+def native_recall(path: Path, boundary: Boundary, turn: str, preview: int) -> list[dict[str, Any]]:
+    home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser().resolve()
+    thread = boundary.thread_id
+    if (not thread or thread != os.environ.get("CODEX_THREAD_ID")
+            or not path.name.endswith(f"-{thread}.jsonl")
+            or not any(path.is_relative_to(home / d) for d in ("sessions", "archived_sessions"))):
+        raise NativeUnavailable("no_matching_local_thread")
+    if turn != boundary.turn_id and turn not in boundary.completed:
+        raise NativeUnavailable("unconfirmed_prior_turn")
+    markers = boundary.in_turn if turn == boundary.turn_id else 0
+    items = read_turn(home, thread, turn, markers)
+    visible = []
+    for item in items:
+        if item.get("type") == "agentMessage" and boundary.summaries:
+            text = item.get("text")
+            if isinstance(text, str) and any(redact_text(text).strip() in s for s in boundary.summaries):
+                # Only the rollout can distinguish a duplicate from a synthesized summary.
+                raise NativeUnavailable("summary_needs_local_anchor")
+        entry = native_projection(item, preview)
+        if entry is not None:
+            visible.append(entry)
+    if not visible:
+        raise NativeUnavailable("no_visible_items")
+    return visible
+
+
+def command_recall(args: argparse.Namespace, path: Path) -> None:
+    """Use the stable native projection for navigation, with the same historical cutoff on fallback."""
+    boundary = prior_boundary(path, navigation=True)
+    payload = base_metadata("recall", LoadedSession([], [], [], boundary.line))
+    reader = "jsonl"
+    fallback = None
+    entries: list[dict[str, Any]] = []
+    if boundary.line and args.reader != "jsonl":
+        try:
+            entries = native_recall(path, boundary, args.turn_id, args.preview_chars)
+            reader = "codex"
+        except NativeUnavailable as error:
+            fallback = str(error)
+        except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+            fallback = "transport_unavailable"
+    if reader == "jsonl" and boundary.line:
+        loaded = load_session(path, history_end=boundary.line)
+        payload = base_metadata("recall", loaded)
+        _, suppressed = build_action_components(loaded.records)
+        records = [r for r in loaded.records if r.turn_id == args.turn_id and r.kind != "compaction"]
+        payload.update(query_filter_metadata(records, suppressed))
+        entries = [record_projection(r, args.preview_chars) for r in records if r.line not in suppressed]
+    if fallback:
+        payload["native_fallback"] = fallback
+    if reader == "codex":
+        payload["projection"] = "navigation_only"
+        payload["tool_bodies_included"] = False
+    end = max(0, len(entries) - args.skip)
+    start = max(0, end - args.limit)
+    payload.update(reader=reader, turn_id=redact_text(args.turn_id), history_completeness="unknown",
+                   safe_records=len(entries), skip=args.skip, returned=end - start, has_more=start > 0,
+                   needs_refinement=payload["input_incomplete"], items=entries[start:end])
+    emit_bounded(payload, "items", preserve_newest=True)
+
+
 def command_outline(args: argparse.Namespace, loaded: LoadedSession) -> None:
     records = filter_records(loaded.records, args)
     records = [record for record in records if record.kind in {"user", "compaction"}]
+    if args.windows:
+        # Group the structural outline only. No command bodies or action graph.
+        windows: dict[int, dict[str, Any]] = {}
+        for record in records:
+            entry = windows.setdefault(record.window, {
+                "line": record.line, "window": record.window, "user_messages": 0,
+            })
+            if record.kind == "user":
+                entry["user_messages"] += 1
+                entry["last_user_line"] = record.line
+                if record.turn_id:
+                    entry["last_turn_id"] = record.turn_id
+        rows = list(windows.values())
+        backward = args.direction == "backward"
+        page = rows[-args.limit:] if backward else rows[:args.limit]
+        payload = base_metadata("outline", loaded)
+        payload.update(direction=args.direction, total_candidates=len(rows), returned=len(page),
+                       has_more=len(rows) > len(page), items=page, needs_refinement=loaded.incomplete)
+        emit_bounded(payload, "items", preserve_newest=backward)
+        return
     page, has_more, cursor = paginate_records(records, args.direction, args.limit)
     payload = base_metadata("outline", loaded)
     payload.update(
@@ -1937,35 +2085,26 @@ def command_slice(args: argparse.Namespace, loaded: LoadedSession) -> None:
 
 def action_candidate(
     component: list[Record],
-    terms: list[str],
+    matched_terms: list[str],
     preview_chars: int,
     diagnostic_only: bool = False,
     index_only: bool = False,
 ) -> dict[str, Any]:
     status, unpaired = component_status(component)
     query_component = diagnostic_only or any(record.query_action for record in component)
-    search_texts = [
-        query_diagnostic_text(record) if query_component else record.text
-        for record in component
-    ]
-    combined = "\n".join(search_texts)
-    matched_terms = [term for term in terms if term.casefold() in combined.casefold()]
-    matching_records = [
-        record
-        for record, search_text in zip(component, search_texts)
-        if any(term.casefold() in search_text.casefold() for term in matched_terms)
-    ]
-    if not matching_records:
-        matching_records = component[-1:]
-    evidence = [
-        candidate_evidence(
-            record,
-            preview_chars,
-            matched_terms,
-            diagnostic_only=query_component,
-        )
-        for record in (matching_records[:2] if not index_only else [])
-    ]
+    evidence = []
+    if not index_only:
+        for record in component:
+            text = query_diagnostic_text(record) if query_component else record.text
+            folded = text.casefold()
+            if any(term.casefold() in folded for term in matched_terms):
+                evidence.append(candidate_evidence(record, preview_chars, matched_terms,
+                                                   diagnostic_only=query_component))
+                if len(evidence) == 2:
+                    break
+        if not evidence:
+            evidence.append(candidate_evidence(component[0], preview_chars, matched_terms,
+                                               diagnostic_only=query_component))
     references = [
         candidate_reference(record, diagnostic_only=query_component)
         for record in component[:10]
@@ -1992,15 +2131,17 @@ def action_candidate(
     }
 
 
-def message_candidate(record: Record, terms: list[str], preview_chars: int) -> dict[str, Any]:
-    matched_terms = [term for term in terms if term.casefold() in record.text.casefold()]
+def message_candidate(
+    record: Record, matched_terms: list[str], preview_chars: int, index_only: bool
+) -> dict[str, Any]:
     return {
         "start_line": record.line,
         "anchor_line": record.line,
         "kind": record.kind,
         "turn_id": record.turn_id,
         "matched_terms": [redact_text(term) for term in matched_terms],
-        "record": candidate_evidence(record, preview_chars, matched_terms),
+        "record": (candidate_reference(record) if index_only
+                   else candidate_evidence(record, preview_chars, matched_terms)),
     }
 
 
@@ -2014,8 +2155,10 @@ def command_search(args: argparse.Namespace, loaded: LoadedSession) -> None:
         args,
         apply_turn=False,
     )
-    components, _ = build_action_components(component_records)
-    _, query_lines = build_action_components(loaded.records)
+    components, query_lines = build_action_components(component_records)
+    if len(component_records) != len(loaded.records):
+        # A cutoff can hide a history reader but retain its result.
+        _, query_lines = build_action_components(loaded.records)
     components = [
         component
         for component in components
@@ -2034,39 +2177,49 @@ def command_search(args: argparse.Namespace, loaded: LoadedSession) -> None:
 
     terms = args.term
 
-    def matches(text: str) -> bool:
-        checks = [term.casefold() in text.casefold() for term in terms]
-        return all(checks) if args.match == "all" else any(checks)
+    folded_terms = [(term, term.casefold()) for term in terms]
+
+    def matching_terms(text: str) -> list[str]:
+        folded = text.casefold()
+        matched = [term for term, key in folded_terms if key in folded]
+        return matched if args.match == "any" or len(matched) == len(terms) else []
 
     candidates: list[tuple[int, int, dict[str, Any]]] = []
     for component in components:
         query_component = any(record.line in query_lines for record in component)
-        combined = "\n".join(
-            query_diagnostic_text(record) if query_component else record.text
-            for record in component
-        )
-        if matches(combined):
+        if args.successful:
+            if query_component or not successful_execution(component):
+                continue
+            # Commands change after a failure. Match the operation/target on the
+            # call side, without requiring the failed diagnostic in a good result.
+            combined = "\n".join(f"{r.name}\n{r.text}" for r in component if r.kind == "call")
+        else:
+            combined = "\n".join(
+                query_diagnostic_text(record) if query_component else record.text
+                for record in component
+            )
+        matched = matching_terms(combined)
+        if matched:
             candidates.append(
                 (
                     component[-1].line,
                     component[0].line,
                     action_candidate(
                         component,
-                        terms,
+                        matched,
                         args.preview_chars,
                         diagnostic_only=query_component,
                         index_only=args.index_only,
                     ),
                 )
             )
-    if args.include_messages:
+    if args.include_messages and not args.successful:
         for record in records:
             if record.kind not in {"user", "assistant"} or not record.text:
                 continue
-            if matches(record.text):
-                candidate = message_candidate(record, terms, args.preview_chars)
-                if args.index_only:
-                    candidate["record"] = candidate_reference(record)
+            matched = matching_terms(record.text)
+            if matched:
+                candidate = message_candidate(record, matched, args.preview_chars, args.index_only)
                 candidates.append(
                     (
                         record.line,
@@ -2085,6 +2238,7 @@ def command_search(args: argparse.Namespace, loaded: LoadedSession) -> None:
         {
             "match": args.match,
             "index_only": args.index_only,
+            "successful_only": args.successful,
             "terms": [redact_text(term) for term in terms],
             "total_matches": total_matches,
             "returned": len(page),
@@ -2099,6 +2253,59 @@ def command_search(args: argparse.Namespace, loaded: LoadedSession) -> None:
     if payload["next_cursor_before_line"] is None:
         payload.pop("next_cursor_before_line")
     emit_bounded(payload, "matches", preserve_newest=False)
+
+
+def wants_fragment(args: argparse.Namespace) -> bool:
+    return (args.tail or args.offset is not None or args.char_range is not None
+            or args.before_text is not None or args.around is not None)
+
+
+def result_fragment(record: Record, args: argparse.Namespace) -> dict[str, Any]:
+    """Index into the already sanitized result, before preview whitespace folding."""
+    item = record_projection(record, args.preview_chars, include_excerpt=False)
+    text = record.text
+    size, width = len(text), args.preview_chars
+    start, end = 0, size
+    if args.tail:
+        start = max(0, size - width)
+    elif args.offset is not None:
+        start = args.offset
+    elif args.char_range is not None:
+        start, requested_end = args.char_range
+        end = min(requested_end, size)
+    else:
+        needle = args.before_text if args.before_text is not None else args.around
+        if not needle or len(needle) > MAX_TERM_CHARS:
+            raise ValueError(f"Fragment anchor must contain 1..{MAX_TERM_CHARS} characters")
+        # count() skips overlapping occurrences, which can make a repeated
+        # suffix appear unique and splice the wrong part of a tool result.
+        count, pos = 0, -1
+        found = text.find(needle)
+        while found != -1:
+            count += 1
+            if count == (args.occurrence or 1):
+                pos = found
+            found = text.find(needle, found + 1)
+        item["occurrences"] = count
+        if pos < 0:
+            return {**item, "fragment_error": "anchor_not_found"}
+        if count > 1 and args.occurrence is None:
+            return {**item, "fragment_error": "ambiguous_anchor"}
+        item.update(match_start=pos, match_end=pos + len(needle))
+        if args.before_text is not None:
+            start, end = max(0, pos - width), pos
+        else:
+            start = max(0, pos - max(0, width - len(needle)) // 2)
+    if start > size:
+        return {**item, "fragment_error": "offset_out_of_range"}
+    end = min(end, start + width)
+    item.update(excerpt=text[start:end], excerpt_start=start, excerpt_end=end,
+                excerpt_truncated=start > 0 or end < size)
+    if start:
+        item["previous_range"] = f"{max(0, start - width)}:{start}"
+    if end < size:
+        item["next_offset"] = end
+    return item
 
 
 def command_show(args: argparse.Namespace, loaded: LoadedSession) -> None:
@@ -2134,30 +2341,17 @@ def command_show(args: argparse.Namespace, loaded: LoadedSession) -> None:
             selected[record.line] = record
         if record.line not in query_lines and set(record.handles).intersection(args.handle):
             selected[record.line] = record
-    if args.turn_id:
+    if args.turn_id and not (args.line or args.call_id or args.handle):
         for record in selector_records:
             if record.turn_id == args.turn_id and record.line not in query_lines:
                 selected[record.line] = record
 
     if args.include_related and selected:
         selected_lines = set(selected)
-        selected_call_ids = {record.call_id for record in selected.values() if record.call_id}
-        selected_handles = {
-            handle
-            for record in selected.values()
-            if record.line not in query_lines
-            for handle in record.handles
-        }
+        # Reuse exactly the components that search built. Matching the raw handle
+        # a second time would reattach unrelated jobs after a handle was recycled.
         for component in components:
-            directly_selected = (
-                any(record.line in selected_lines for record in component)
-                or any(record.call_id in selected_call_ids for record in component if record.call_id)
-            )
-            query_component = any(record.line in query_lines for record in component)
-            shares_handle = any(
-                set(record.handles).intersection(selected_handles) for record in component
-            )
-            if directly_selected or (shares_handle and not query_component):
+            if any(record.line in selected_lines for record in component):
                 for record in component:
                     selected[record.line] = record
 
@@ -2175,6 +2369,29 @@ def command_show(args: argparse.Namespace, loaded: LoadedSession) -> None:
     has_more = total_selected > len(page)
     payload = base_metadata("show", loaded)
     payload.update(query_filter_metadata(filter_records(loaded.records, args), query_lines))
+    fragment = wants_fragment(args)
+    if args.occurrence is not None and args.before_text is None and args.around is None:
+        raise ValueError("--occurrence requires --before-text or --around")
+    if fragment:
+        if args.term or len(args.line) != 1 or args.call_id or args.handle or args.include_related:
+            raise ValueError("Fragment reads require one --line and no other selectors or --term")
+        if (not page or page[0].kind != "result" or page[0].line in query_lines
+                or not page[0].call_id):
+            raise ValueError("Fragment reads require one visible result inside the history boundary")
+        calls = [r for r in scope_records if r.kind == "call" and r.window == page[0].window
+                 and r.call_id == page[0].call_id]
+        if len(calls) != 1 or calls[0].line >= page[0].line:
+            raise ValueError("Fragment reads require one unambiguous preceding call")
+        payload["projection"] = "selected_result_and_call_guards"
+        items = [result_fragment(page[0], args)]
+        if "fragment_error" in items[0]:
+            payload["refinement_reasons"].append(items[0]["fragment_error"])
+    else:
+        items = [
+            record_projection(record, args.preview_chars, args.term,
+                              diagnostic_only=record.line in query_lines)
+            for record in page
+        ]
     payload.update(
         {
             "selected": total_selected,
@@ -2182,21 +2399,21 @@ def command_show(args: argparse.Namespace, loaded: LoadedSession) -> None:
             "history_completeness": "unknown",
             "returned": len(page),
             "has_more": has_more,
-            "needs_refinement": loaded.incomplete,
-            "items": [
-                record_projection(
-                    record,
-                    args.preview_chars,
-                    args.term,
-                    diagnostic_only=record.line in query_lines,
-                )
-                for record in page
-            ],
+            "needs_refinement": bool(payload["refinement_reasons"]),
+            "items": items,
         }
     )
     if has_more and page:
         payload["next_after_line"] = page[-1].line
     emit_bounded(payload, "items", preserve_newest=False)
+
+
+def char_range(value: str) -> tuple[int, int]:
+    if re.fullmatch(r"\d+:\d+", value):
+        start, end = map(int, value.split(":"))
+        if start < end:
+            return start, end
+    raise argparse.ArgumentTypeError("expected zero-based START:END with START < END")
 
 
 def capped_int(minimum: int, maximum: int):
@@ -2245,6 +2462,9 @@ def output_control_help() -> str:
 
 
 def add_common_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--scope", choices=("prior", "all"), default="prior",
+                        help="Prior windows only by default. With no compaction, prior is empty. "
+                             "Use all only for an explicit full-session inspection.")
     parser.add_argument("--transcript")
     parser.add_argument("--session-id")
     parser.add_argument("--before-line", type=int)
@@ -2257,8 +2477,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog=(
-            "Use one launcher: query_session.py <outline|slice|search|show> [options].\n"
-            "The four names are positional subcommands, not separate *_session.py files.\n"
+            "Use one launcher: query_session.py <outline|recall|slice|search|show> [options].\n"
+            "These are positional subcommands, not separate *_session.py files.\n"
             "Output controls show default (minimum..cap); values above a cap are capped:\n"
             f"{output_control_help()}"
         ),
@@ -2266,8 +2486,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    recall = subparsers.add_parser("recall", help="Read a prior turn via stable Codex pages, falling back to JSONL")
+    recall.add_argument("--transcript")
+    recall.add_argument("--session-id")
+    recall.add_argument("--turn-id", required=True)
+    recall.add_argument("--reader", choices=("auto", "jsonl"), default="auto")
+    recall.add_argument("--skip", type=capped_int(0, sys.maxsize), default=0,
+                        help="Skip this many newer entries from the same reader and turn")
+    add_output_control(recall, "recall", "limit", "Maximum entries per page")
+    add_output_control(recall, "recall", "preview-chars", "Maximum characters per entry")
+
     outline = subparsers.add_parser("outline", help="List genuine user messages and compaction boundaries")
     add_common_arguments(outline)
+    outline.add_argument("--windows", action="store_true", help="Group user anchors by compaction window")
     outline.add_argument("--direction", choices=("backward", "forward"), default="backward")
     add_output_control(outline, "outline", "limit", "Maximum records per page")
     add_output_control(outline, "outline", "preview-chars", "Maximum characters per excerpt")
@@ -2295,6 +2526,9 @@ def build_parser() -> argparse.ArgumentParser:
     add_output_control(search, "search", "preview-chars", "Maximum characters per excerpt")
     search.add_argument("--include-query-actions", action="store_true")
     search.add_argument("--include-messages", action="store_true")
+    search.add_argument("--successful", action="store_true",
+                        help="Find paired successful executions matching call terms, newest first. "
+                             "A successful process is only a candidate for a verified method.")
     search.add_argument(
         "--index-only", action="store_true",
         help="Return candidate anchors and states without body excerpts; input is still scanned",
@@ -2307,6 +2541,14 @@ def build_parser() -> argparse.ArgumentParser:
     show.add_argument("--call-id", action="append", default=[])
     show.add_argument("--handle", action="append", default=[])
     show.add_argument("--term", action="append", default=[])
+    fragment = show.add_mutually_exclusive_group()
+    fragment.add_argument("--offset", type=capped_int(0, sys.maxsize), help="Start at a sanitized character offset")
+    fragment.add_argument("--range", dest="char_range", type=char_range, metavar="START:END",
+                          help="Read a half-open character range of one result --line")
+    fragment.add_argument("--tail", action="store_true", help="Read the end of one result --line")
+    fragment.add_argument("--before-text", help="Read just before an exact retained fragment")
+    fragment.add_argument("--around", help="Read around an exact fragment in one result --line")
+    show.add_argument("--occurrence", type=capped_int(1, sys.maxsize), help="One-based occurrence of an ambiguous fragment")
     show.add_argument("--include-related", action="store_true")
     show.add_argument(
         "--results-only", action="store_true",
@@ -2323,10 +2565,16 @@ def main() -> int:
     args = parser.parse_args()
     try:
         transcript = resolve_transcript(args.transcript, args.session_id)
+        if args.command == "recall":
+            command_recall(args, transcript)
+            return 0
+        end = prior_boundary(transcript).line if args.scope == "prior" else None
         if args.command == "outline":
-            loaded = load_outline(transcript)
+            loaded = load_outline(transcript, history_end=end)
+        elif args.command == "show" and wants_fragment(args) and len(args.line) == 1:
+            loaded = load_session(transcript, history_end=end, result_line=args.line[0])
         else:
-            loaded = load_session(transcript)
+            loaded = load_session(transcript, history_end=end)
         if args.command == "show" and not (
             args.line or args.call_id or args.handle or args.turn_id
         ):

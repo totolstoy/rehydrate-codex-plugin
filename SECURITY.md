@@ -10,8 +10,14 @@ transcripts, credentials, session files, or other sensitive data in a public iss
 - Rehydrate's hook scripts do not make network requests.
 - The skill reads only relevant records across the session and does not load the complete transcript
   by default.
-- The bundled query helper is local and read-only. It performs no network access, creates no sidecar
-  index, and emits valid bounded JSON with explicit continuation or incomplete-state markers.
+- The JSONL reader is local and read-only. It creates no sidecar index and emits bounded JSON.
+  The optional `recall` adapter invokes the host Codex executable over stdio for stable list methods
+  only. The host retains its normal permissions and data handling. No remote History API, experimental
+  opt-in, thread resume or turn creation is requested. Unsupported hosts fall back to the local reader.
+- Automatic recovery stops before the latest verified compaction, even within a turn. No marker
+  means no prior evidence. `--scope all` is reserved for explicit full-session inspection.
+- Fragment reads require one selected result and a corresponding call. Redaction precedes character
+  selection. Repeated anchors require disambiguation. Never join text across unrelated executions.
 - Recovery is limited to user-visible messages and observable assistant actions. The skill must not
   inspect, extract, summarize, or expose hidden reasoning, reasoning summaries, encrypted content,
   credentials, or unrelated sensitive data.
@@ -64,10 +70,10 @@ transcripts, credentials, session files, or other sensitive data in a public iss
   prerequisites before reusing an old fix and must not rescan the same key after repeated failures.
 - A deliberate probe bypasses failure recovery only when its negative result is an expected, accepted
   branch with both a predefined interpretation and a predefined next step.
-- The mandatory first failure lookup does not require remembering old decisions. Prefer the current
-  failed-call line as the exclusive upper bound, including attempts since activation. If unavailable,
-  disclose the narrower compaction-boundary fallback or explicitly exclude the current attempt.
-  A zero-match literal search permits diagnosis but cannot prove that relevant history never existed.
+- The mandatory first failure lookup seeks a working method by operation and target in prior windows.
+  Use evidence already in context for the current window. A successful process is a candidate and
+  still requires verification. Search alternative actions and error fragments when necessary. A
+  zero-match literal search permits diagnosis but cannot prove that relevant history never existed.
 - Unexpected failures must return control to the model before a retry or workaround. A retry must not
   be pre-authored in the same code-mode script unless it is an expected probe branch.
 - The failure checkpoint is a model-level contract in the compact-injected skill, not a per-tool hook

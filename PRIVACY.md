@@ -8,19 +8,23 @@ inactive before compaction unless the user explicitly invokes `$rehydrate:rehydr
 hook injects the complete skill after each compaction so its policy remains available throughout the
 new context window.
 
-The plugin includes a local, read-only Python 3.10+ helper for progressive transcript queries. The
-helper makes no network requests, writes no files, creates no index database, and uses no third-party
-Python packages. Every `outline` page avoids building the full action graph, including deep backward
-pagination. The skill locates the current helper through Codex's structured installed-plugin listing
-instead of using a cached path from an older task.
+The local Python 3.10+ helper has no third-party dependencies. It creates no index, notes, or
+transcript copy. Its own JSONL queries perform no network access. The skill resolves the installed
+helper through the Codex plugin listing. `outline` avoids building the action graph.
 
 ## Data used
 
-Version 0.4.5 may use available Codex native history tools for ordinary recall within the authorized
-session. Those reads follow Codex permissions and data handling; the Python helper still performs no
-network requests. Missing MCP result bodies, full async output and mandatory failure lookups go
-directly to the helper. `search --index-only` omits body excerpts, while `show --results-only` omits
-command bodies after selecting related records. Neither option bypasses sanitization or writes state.
+In 0.5.0 automatic evidence reads exclude the current window. A structural scan identifies the
+latest compaction, turn lifecycle and session identity. Without a boundary, automatic queries return
+no records. An explicit full-session inspection can use `--scope all` on the JSONL commands.
+
+`recall` can start the local Codex App Server over stdio. It requests turn metadata and selected
+historical items with the stable list APIs. The adapter projects visible messages, commands, exit
+codes and changed paths. It does not send history to a separate service, resume threads or start
+model turns. Codex itself can access its normal configuration, logs, storage and services under the
+host's permissions and policies. Use `recall --reader jsonl` to avoid starting the host. The remaining
+commands use only local JSONL. Selected excerpts are visible to the model under the active Codex
+session's data handling policy.
 
 After Codex compacts a task, the activation hook receives the `SessionStart` metadata supplied by Codex and
 injects the bundled skill instructions into the new context. It does not expose the installation
@@ -62,19 +66,14 @@ Version `0.4.2` has no per-tool hook and does not rescan the transcript after ev
 reads occur only under the active skill policy when initial continuity, a later request, a material
 action boundary, or a material failure makes earlier evidence relevant.
 
-After a material command or tool failure, a targeted read compares the current operation, target,
-command, and stable error fragments with earlier failures and verified recoveries. This happens
-before the first retry or workaround, and matching failures are followed through to the most recent
-verified success. A lookup may be reused only for the same key after it has been performed since
-activation. A deliberate probe is exempt only when its negative result is an expected, accepted
-branch with a predefined interpretation and next step. Repeated failures with the same key do not
-cause repeated scans.
+After a material failure, look for a working method before the first retry or workaround. The Agent
+uses prior-window operation and target terms and checks the most recent verified success against
+current prerequisites. Error text is optional. A still-valid lookup may be reused for the same key
+since activation. An expected probe branch requires a predefined interpretation and next step.
 
-This first lookup does not depend on remembering an old decision. Its preferred exclusive upper bound
-is the current failed call, so earlier attempts since activation remain searchable. An unresolved
-boundary falls back to the activation compaction with its narrower scope disclosed, or explicitly
-excludes the current attempt when neither anchor exists. Literal zero-match searches do not prove
-absence of relevant history, and untruncated excerpts do not prove complete original history.
+For a partial tool result, only the necessary sanitized fragment should be returned. The retained
+suffix stays in context. Ambiguous matches require disambiguation. The plugin cannot restore a gap
+that was never persisted. `--index-only` and `--results-only` retain normal sanitization.
 
 Rehydrate excludes hidden reasoning, reasoning summaries, encrypted content, developer and runtime
 wrappers, nested `replacement_history`, common credential forms, and unrelated sensitive data. The
