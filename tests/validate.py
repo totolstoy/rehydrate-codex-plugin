@@ -391,14 +391,14 @@ readme = (ROOT / "README.md").read_text(encoding="utf-8")
 readme_search = re.sub(r"\s+", " ", readme)
 changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
 assert f"rehydrate-codex-plugin-{release_version}" in readme
-assert f"### {release_version}\n" in changelog or f"## {release_version} -" in changelog
+assert f"## {release_version} -" in changelog
 assert "## Unreleased" in changelog
 assert "native compacted summary and retained recent turns" in changelog
 assert "most recent meaningful segment is relevant but insufficient" in changelog
 assert "lightweight structural scan" in changelog
 assert "continue to terminal status" in changelog
 for phrase in (
-    f"This branch targets `{release_version}`.",
+    f"The current release is [Rehydrate `{release_version}`]({manifest['repository']}/releases/tag/v{release_version}).",
     "final meaningful pre-compaction work segment",
     "latest genuine user message before the compaction boundary",
     "native compacted summary and retained recent turns",

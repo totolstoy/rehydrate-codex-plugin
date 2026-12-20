@@ -4,7 +4,7 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
-### 0.5.0
+## 0.5.0 - 2026-12-20
 
 - Restrict automatic recovery to earlier windows, including failure checks. Expose the exclusive
   cutoff and a manual `--scope all` compatibility option. Handle window resets without a summary.

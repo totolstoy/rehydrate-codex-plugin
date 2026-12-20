@@ -2,7 +2,7 @@
 
 [![Validate](https://github.com/totolstoy/rehydrate-codex-plugin/actions/workflows/validate.yml/badge.svg)](https://github.com/totolstoy/rehydrate-codex-plugin/actions/workflows/validate.yml)
 
-This branch targets `0.5.0`. The public marketplace may still serve an earlier release.
+The current release is [Rehydrate `0.5.0`](https://github.com/totolstoy/rehydrate-codex-plugin/releases/tag/v0.5.0).
 
 Rehydrate helps Codex continue after context compaction. The Agent uses retained context and any
 native summary first, without querying recent requests again. If an earlier detail matters, it can
@@ -178,7 +178,8 @@ In one fixture, only the local reader returned the earlier tool output.
 The two isolated sessions used a real Codex client and a local simulated model. Both an explicit
 window change and an automatic budget reset injected the complete bundled skill. These checks cover
 the hook and reader behavior. They do not measure how often a live model chooses the right evidence.
-The local test suite ran on Python 3.10 and 3.12. Windows execution remains a CI check.
+All 91 tests passed locally on Python 3.10 and 3.12. GitHub Actions also passed the Linux
+checks and the Windows query, recovery and PowerShell hook tests.
 
 #### Historical 0.4.5 test environment and coverage
 
