@@ -154,6 +154,12 @@ offset and checks the cumulative record count. It streams the parts without writ
 copy. Use the returned logical line numbers with the same thread ID for `show`, `slice` and paging.
 The enclosing Codex turn ID takes precedence over internal invocation IDs on individual messages.
 
+The latest turn may contain a continuation with no new user message. Use `recall` for its outcome.
+To inspect subagent activity, search with `--term spawn_agent`. For temporary CLI runs, try
+`--term=--ephemeral`. Expand the matching parent call with `show --line N --include-related` to see
+recorded waits and results. These lookups stay in the specified thread. They cannot reconstruct
+an ephemeral conversation that Codex never saved.
+
 For `.jsonl.zst` parts use Python 3.14+ with `compression.zstd` or put the `zstd` executable on
 `PATH`. This applies to local verification before native recall as well. If the decoder is missing
 or a link cannot be verified, the helper reports the problem. When available, the desktop

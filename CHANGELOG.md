@@ -14,6 +14,8 @@ All notable changes to this project are documented in this file.
 - Follow verified `history_base` links across paginated rollouts, including older `.jsonl.zst`
   files. Use the enclosing turn ID for replies and tool outputs that have their own invocation IDs.
   Skip processing other turns' result bodies when reading a selected turn.
+- Match tool names in ordinary searches so subagent calls can be located even when their
+  inputs omit the tool name. Preserve the parent thread's saved temporary execution results.
 - Keep implicit invocation disabled and the compact-only `SessionStart` hook unchanged. Automatic
   recovery and failure checks remain limited to earlier windows of the active thread.
 

@@ -419,6 +419,29 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(page['native_fallback'], 'summary_needs_local_anchor')
             self.assertEqual([i['excerpt'] for i in page['items']], ['original', 'continued'])
 
+    def test_named_thread_tool_name_matches_and_temporary_run_stays_paired(self):
+        self.write(HEADER, message('user', 'earlier question', 'old'), CUT, lifecycle('task_started'),
+                   call('agent', 'collaboration.spawn_agent', 'review the report', 'internal-a'),
+                   result('agent', 'created', 'internal-a'), *operation('temp', 'codex exec --ephemeral',
+                             'Process running with session ID 42\nOutput:\nstarted', 'internal-b'),
+                   *operation('other', 'unrelated run', {'exit_code': 0}, 'internal-c'),
+                   call('wait', 'write_stdin', '{"session_id":42}', 'internal-d', custom=False),
+                   result('wait', 'Process exited with code 0\nOutput:\nfinished', 'internal-d', custom=False),
+                   message('assistant', 'completed without a new user message', 'internal-e'),
+                   lifecycle('task_complete'))
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=ACTIVE):
+            page = self.read('search', '--session-id', LINK, '--term', 'spawn_agent', '--term', 'created')
+            self.assertEqual(page['total_matches'], 1)
+            self.assertEqual(page['matches'][0]['evidence'][0]['name'], 'collaboration.spawn_agent')
+            chain = self.read('search', '--session-id', LINK, '--index-only',
+                              '--term=--ephemeral', '--term', 'finished')['matches'][0]
+            self.assertEqual(chain['call_ids'], ['temp', 'wait'])
+            self.assertEqual(chain['state'], 'succeeded')
+            self.assertEqual(chain['evidence'], [])
+            local = self.read('recall', '--session-id', LINK, '--reader', 'jsonl')
+            self.assertEqual(local['turn_id'], 'split')
+            self.assertEqual(local['items'][-1]['excerpt'], 'completed without a new user message')
+
     def test_parent_turn_owns_agent_and_tool_items_across_compaction(self):
         self.write(HEADER, lifecycle('task_started'), message('user', 'question', 'split'),
                    *operation('a', 'check status', 'ok', 'internal-a'), CUT, MIRROR,

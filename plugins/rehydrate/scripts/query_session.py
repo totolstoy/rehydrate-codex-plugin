@@ -2300,6 +2300,13 @@ def command_slice(args: argparse.Namespace, loaded: LoadedSession) -> None:
     emit_bounded(payload, "items", preserve_newest=args.direction == "backward")
 
 
+def action_search_text(record: Record, diagnostic_only: bool) -> str:
+    if diagnostic_only:
+        return query_diagnostic_text(record)
+    # Operations such as spawn_agent often appear only in the tool name.
+    return f"{record.name}\n{record.text}" if record.kind == "call" else record.text
+
+
 def action_candidate(
     component: list[Record],
     matched_terms: list[str],
@@ -2312,8 +2319,7 @@ def action_candidate(
     evidence = []
     if not index_only:
         for record in component:
-            text = query_diagnostic_text(record) if query_component else record.text
-            folded = text.casefold()
+            folded = action_search_text(record, query_component).casefold()
             if any(term.casefold() in folded for term in matched_terms):
                 evidence.append(candidate_evidence(record, preview_chars, matched_terms,
                                                    diagnostic_only=query_component))
@@ -2404,17 +2410,14 @@ def command_search(args: argparse.Namespace, loaded: LoadedSession) -> None:
     candidates: list[tuple[int, int, dict[str, Any]]] = []
     for component in components:
         query_component = any(record.line in query_lines for record in component)
-        if args.successful:
-            if query_component or not successful_execution(component):
-                continue
-            # Commands change after a failure. Match the operation/target on the
-            # call side, without requiring the failed diagnostic in a good result.
-            combined = "\n".join(f"{r.name}\n{r.text}" for r in component if r.kind == "call")
-        else:
-            combined = "\n".join(
-                query_diagnostic_text(record) if query_component else record.text
-                for record in component
-            )
+        if args.successful and (query_component or not successful_execution(component)):
+            continue
+        # For a proven method match only calls, without requiring the failed
+        # diagnostic in a good result. Ordinary search includes result text too.
+        combined = "\n".join(
+            action_search_text(record, query_component)
+            for record in component if not args.successful or record.kind == "call"
+        )
         matched = matching_terms(combined)
         if matched:
             candidates.append(
@@ -2743,7 +2746,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     search = subparsers.add_parser("search", help="Find bounded candidates using literal term intersections")
     add_common_arguments(search)
-    search.add_argument("--term", action="append", required=True)
+    search.add_argument("--term", action="append", required=True,
+                        help="Literal match on tool names, inputs and results. Repeat for more terms.")
     search.add_argument("--cursor-before-line", type=int)
     search.add_argument("--match", choices=("all", "any"), default="all")
     add_output_control(search, "search", "limit", "Maximum candidates per page")
