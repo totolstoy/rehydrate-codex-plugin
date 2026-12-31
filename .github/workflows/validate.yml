@@ -39,7 +39,8 @@ jobs:
           plugin_root="$PWD/plugins/rehydrate"
           output=$(printf '%s' '{"source":"compact","session_id":"test"}' | PLUGIN_ROOT="$plugin_root" plugins/rehydrate/scripts/rehydrate-on-compact.sh)
           printf '%s\n' "$output" | grep -F '<rehydrate-trigger>'
-          printf '%s\n' "$output" | grep -F '<rehydrate-runtime version="0.5.0" />'
+          printf '%s\n' "$output" | grep -F '<rehydrate-runtime version="0.5.1" />'
+          printf '%s\n' "$output" | grep -F 'recall --session-id ID_OR_LINK'
           printf '%s\n' "$output" | grep -F '<name>rehydrate:rehydrate</name>'
           printf '%s\n' "$output" | grep -F '# Rehydrate'
           printf '%s\n' "$output" | grep -F 'complete skill body is embedded below and is already loaded'
@@ -113,8 +114,11 @@ jobs:
           if (-not $joined.Contains('<rehydrate-trigger>')) {
             throw 'Missing rehydrate trigger marker'
           }
-          if (-not $joined.Contains('<rehydrate-runtime version="0.5.0" />')) {
+          if (-not $joined.Contains('<rehydrate-runtime version="0.5.1" />')) {
             throw 'Missing diagnostic Rehydrate runtime marker'
+          }
+          if (-not $joined.Contains('recall --session-id ID_OR_LINK')) {
+            throw 'Missing explicit thread lookup instructions'
           }
           if (-not $joined.Contains('<name>rehydrate:rehydrate</name>')) {
             throw 'Missing runtime skill name'

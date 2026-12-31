@@ -11,13 +11,15 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
 from itertools import islice
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 if __name__ == "__main__":
     # An installed plugin may be on a read-only volume.
@@ -311,6 +313,7 @@ class LoadedSession:
     malformed_lines: list[int]
     skipped_invalid_utf8: list[int]
     history_end: int | None = None
+    target_thread_id: str | None = None
 
     @property
     def incomplete(self) -> bool:
@@ -1269,9 +1272,10 @@ class Boundary:
     completed: set[str] = field(default_factory=set)
     thread_id: str = ""
     summaries: list[str] = field(default_factory=list)
+    latest_turn_id: str = ""
 
 
-def prior_boundary(path: Path, *, navigation: bool = False) -> Boundary:
+def prior_boundary(target: SessionTarget, *, navigation: bool = False) -> Boundary:
     """Find a structural cutoff. Never parse current tool output as evidence.
 
     A context_compacted event following a top-level compacted record can be its
@@ -1279,16 +1283,16 @@ def prior_boundary(path: Path, *, navigation: bool = False) -> Boundary:
     navigation needs turn lifecycle metadata. No cutoff means an empty prefix.
     """
     boundary = Boundary(0)
-    active = thread_id = ""
+    active = thread_id = latest_turn = ""
     completed: set[str] = set()
     summaries: list[str] = []
     in_turn = 0
     mirror = False
-    with path.open("rb") as stream:
+    with closing(target.lines()) as stream:
         for number, raw in enumerate(stream, 1):
             is_marker = b'"compacted"' in raw or b'"context_compacted"' in raw
             lifecycle = navigation and any(key in raw for key in (
-                b'"task_started"', b'"task_complete"', b'"turn_context"', b'"session_meta"'
+                b'"task_started"', b'"task_complete"', b'"turn_aborted"', b'"turn_context"', b'"session_meta"'
             ))
             if not (is_marker or lifecycle or mirror):
                 continue
@@ -1309,10 +1313,13 @@ def prior_boundary(path: Path, *, navigation: bool = False) -> Boundary:
                 turn = body.get("turn_id")
                 if isinstance(turn, str) and turn:
                     if event == "task_started" or kind == "turn_context":
+                        latest_turn = turn
                         if turn != active:
                             active, in_turn = turn, 0
-                    elif event == "task_complete":
-                        completed.add(turn)
+                    elif event in ("task_complete", "turn_aborted"):
+                        latest_turn = turn
+                        if event == "task_complete":
+                            completed.add(turn)
                         if active == turn:
                             active, in_turn = "", 0
             if kind == "compacted" or event == "context_compacted":
@@ -1326,11 +1333,16 @@ def prior_boundary(path: Path, *, navigation: bool = False) -> Boundary:
                 boundary = Boundary(number, active, in_turn, set(completed), thread_id, summaries)
             elif mirror and closes_compaction_mirror(kind, body):
                 mirror = False
+    # An explicitly selected thread can have turns even without a compaction.
+    # Keep the cutoff's own turn and completed set intact for prior-only reads.
+    boundary.latest_turn_id = latest_turn
+    if not boundary.line:
+        boundary.thread_id = thread_id
     return boundary
 
 
-def load_session(path: Path, *, history_end: int | None = None, outline: bool = False,
-                 result_line: int | None = None) -> LoadedSession:
+def load_session(target: SessionTarget, *, history_end: int | None = None, outline: bool = False,
+                 result_line: int | None = None, recall_turn: str = "") -> LoadedSession:
     """Load the prefix through the cutoff only to suppress a mirrored compact summary."""
     records: list[Record] = []
     malformed: list[int] = []
@@ -1340,7 +1352,7 @@ def load_session(path: Path, *, history_end: int | None = None, outline: bool = 
     mirror = False
     cutoff_confirmed = not history_end
     summaries: list[tuple[int, int, str]] = []
-    with path.open("rb") as handle:
+    with closing(target.lines()) as handle:
         for line, raw in enumerate(islice(handle, history_end), 1):
             if not raw.strip():
                 continue
@@ -1364,7 +1376,7 @@ def load_session(path: Path, *, history_end: int | None = None, outline: bool = 
             if kind == "turn_context" or event == "task_started":
                 turn = body.get("turn_id")
                 active_turn = turn if isinstance(turn, str) else ""
-            elif event == "task_complete":
+            elif event in ("task_complete", "turn_aborted"):
                 active_turn = ""
             if kind == "compacted" or (kind == "event_msg" and body.get("type") == "context_compacted"):
                 if kind == "event_msg" and mirror:
@@ -1384,11 +1396,16 @@ def load_session(path: Path, *, history_end: int | None = None, outline: bool = 
                 continue
             if line == history_end:
                 # Never turn a changed or partially rewritten cutoff into evidence.
-                return LoadedSession([], [line], [], history_end)
+                return LoadedSession([], [line], [], history_end, target.other_thread)
             if mirror and closes_compaction_mirror(kind, body):
                 mirror = False
             record = None
             if kind == "response_item":
+                if (recall_turn and body.get("type") in ("function_call_output", "custom_tool_call_output")
+                        and (active_turn or metadata_value(body, "turn_id")) != recall_turn):
+                    # Keep every call-side query guard and all messages for summary
+                    # suppression. Other turns' tool bodies cannot appear in recall.
+                    continue
                 # A fragment needs the selected result and call-side query guards.
                 # Skip sanitizing unrelated long result bodies or building their graph.
                 if result_line is not None:
@@ -1399,46 +1416,231 @@ def load_session(path: Path, *, history_end: int | None = None, outline: bool = 
             elif kind == "event_msg" and result_line is None:
                 record = parse_event_message(line, stamp, body, window)
             if record is not None:
-                if not record.turn_id:
+                # A message can carry an internal model invocation ID. Use the
+                # enclosing Codex turn for the user, replies, calls and results.
+                if active_turn:
                     record.turn_id = active_turn
                 if not outline or record.kind == "user":
                     records.append(record)
     if not cutoff_confirmed:
-        return LoadedSession([], [history_end], invalid, history_end)
+        return LoadedSession([], [history_end], invalid, history_end, target.other_thread)
     if result_line is not None:
-        return LoadedSession(records, malformed, invalid, history_end)
+        return LoadedSession(records, malformed, invalid, history_end, target.other_thread)
     records = merge_visible_messages(records)
     if summaries:
         records = remove_synthesized_precompaction_assistant(records, summaries)
-    return LoadedSession(records, malformed, invalid, history_end)
+    return LoadedSession(records, malformed, invalid, history_end, target.other_thread)
 
 
-def load_outline(path: Path, *, history_end: int | None = None) -> LoadedSession:
-    return load_session(path, history_end=history_end, outline=True)
+def load_outline(target: SessionTarget, *, history_end: int | None = None) -> LoadedSession:
+    return load_session(target, history_end=history_end, outline=True)
 
 
-def resolve_transcript(transcript: str | None, session_id: str | None) -> Path:
+THREAD_ID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
+ROLLOUT_NAME = re.compile(
+    rf".*-(?P<thread>{THREAD_ID.pattern})(?:_(?P<part>{THREAD_ID.pattern}))?\.jsonl(?:\.zst)?"
+)
+
+
+def parse_thread_id(value: str) -> str:
+    """Accept a single Codex UUID or deep link, never a filename pattern."""
+    value = value.strip().lower()
+    if value.startswith("codex://threads/"):
+        value = value.removeprefix("codex://threads/").removesuffix("/")
+    if not THREAD_ID.fullmatch(value):
+        raise ValueError("Expected a Codex thread UUID or codex://threads/<UUID>")
+    return value
+
+
+def matches_rollout(path: Path, thread: str) -> bool:
+    # Some Codex rollouts append a second UUID. Only the first identifies the thread.
+    match = ROLLOUT_NAME.fullmatch(path.name)
+    return match is not None and match["thread"] == thread
+
+
+def local_rollout(path: Path, thread: str, home: Path) -> bool:
+    return (matches_rollout(path, thread)
+            and any(path.is_relative_to(home / d) for d in ("sessions", "archived_sessions")))
+
+
+def segment_lines(path: Path) -> Iterator[bytes]:
+    """Stream an original rollout in place, including Codex's compressed pages."""
+    if path.suffix != ".zst":
+        with path.open("rb") as source:
+            yield from source
+        return
+    try:
+        from compression import zstd
+    except ImportError:
+        zstd = None
+    if zstd is not None:
+        try:
+            with zstd.open(path, "rb") as source:
+                yield from source
+        except (zstd.ZstdError, EOFError) as exc:
+            raise ValueError("Invalid compressed rollout") from exc
+        return
+    executable = shutil.which("zstd")
+    if (not executable or not Path(executable).is_absolute() or Path(executable).resolve().parent == Path.cwd()
+            or Path(executable).suffix.lower() in {".cmd", ".bat"}):
+        raise ValueError("Compressed history requires Python 3.14+ with compression.zstd or zstd on PATH")
+    with subprocess.Popen([executable, "-qdc", "--", str(path)], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        assert process.stdout is not None
+        try:
+            yield from process.stdout
+            if process.wait() != 0:
+                raise ValueError("Invalid compressed rollout")
+        finally:
+            # A header read or a history_base boundary can end before the decoder.
+            if process.poll() is None:
+                process.kill()
+
+
+@dataclass(frozen=True)
+class RolloutPart:
+    path: Path
+    end_bytes: int | None = None
+    end_ordinal: int | None = None
+
+
+def part_header(path: Path, thread: str, home: Path) -> tuple[str, dict[str, Any] | None]:
+    """Bind a named lookup to its own rollout before projecting any evidence."""
+    if not local_rollout(path, thread, home):
+        raise ValueError("Selected rollout does not match the requested thread")
+    with closing(segment_lines(path)) as stream:
+        first = next(stream, b"")
+        try:
+            header = json.loads(first)
+        except (ValueError, RecursionError):
+            header = None
+    if (not isinstance(header, dict) or header.get("type") != "session_meta"
+            or not isinstance(header.get("payload"), dict) or header["payload"].get("id") != thread):
+        raise ValueError("Cannot confirm the requested thread from rollout metadata")
+    name = ROLLOUT_NAME.fullmatch(path.name)
+    assert name is not None
+    part_id = name["part"] or thread
+    meta = header["payload"]
+    # The writer may repeat the logical ID here. history_base names the file part.
+    if meta.get("session_id", thread) not in (thread, part_id):
+        raise ValueError("Rollout session ID does not match its filename")
+    base = meta.get("history_base")
+    if base is not None and (
+        not isinstance(base, dict) or not isinstance(base.get("thread_id"), str)
+        or any(type(base.get(k)) is not int or base[k] <= 0
+               for k in ("end_byte_offset", "end_ordinal_exclusive"))
+    ):
+        raise ValueError("Invalid rollout history_base")
+    return part_id, base
+
+
+def linked_parts(paths: list[Path], thread: str, home: Path) -> tuple[RolloutPart, ...]:
+    """Walk only links between verified parts of this thread, never by timestamp."""
+    by_id: dict[str, tuple[Path, dict[str, Any] | None]] = {}
+    parents: set[str] = set()
+    for path in paths:
+        part_id, base = part_header(path, thread, home)
+        if part_id in by_id:
+            raise ValueError(f"Expected one transcript per session part, found {len(paths)} candidates")
+        by_id[part_id] = (path, base)
+        if base:
+            parents.add(base["thread_id"])
+    heads = set(by_id) - parents
+    if len(heads) != 1 or not parents.issubset(by_id):
+        raise ValueError("Missing or ambiguous rollout history for the selected thread")
+    part_id = heads.pop()
+    parts = []
+    end_bytes = end_ordinal = None
+    while True:
+        if part_id not in by_id:
+            raise ValueError("Cyclic rollout history")
+        path, base = by_id.pop(part_id)
+        parts.append(RolloutPart(path, end_bytes, end_ordinal))
+        if base is None:
+            break
+        part_id = base["thread_id"]
+        end_bytes, end_ordinal = base["end_byte_offset"], base["end_ordinal_exclusive"]
+    if by_id:
+        raise ValueError("Disconnected rollout history")
+    return tuple(reversed(parts))
+
+
+@dataclass(frozen=True)
+class SessionTarget:
+    parts: tuple[RolloutPart, ...]
+    scope: str
+    other_thread: str | None = None
+
+    def lines(self) -> Iterator[bytes]:
+        # Offsets are local uncompressed bytes. Ordinals span the entire chain.
+        ordinal = 0
+        for part in self.parts:
+            with closing(segment_lines(part.path)) as stream:
+                if part.end_bytes is None:
+                    yield from stream
+                    return
+                assert part.end_ordinal is not None
+                offset = 0
+                for raw in stream:
+                    offset += len(raw)
+                    ordinal += 1
+                    if offset > part.end_bytes or ordinal > part.end_ordinal:
+                        raise ValueError("Rollout history ends outside a confirmed record")
+                    yield raw
+                    if offset == part.end_bytes:
+                        break
+                if offset != part.end_bytes or ordinal != part.end_ordinal:
+                    raise ValueError("Rollout history length does not match history_base")
+
+
+def resolve_target(args: argparse.Namespace) -> SessionTarget:
+    """Only an explicit, distinct ID can change the default recovery scope."""
+    current = os.environ.get("CODEX_THREAD_ID", "").strip().lower()
+    requested = parse_thread_id(args.session_id) if args.session_id is not None else None
+    other = requested if requested != current else None
+    if not THREAD_ID.fullmatch(current) and args.scope != "all":
+        other = None
+    scope = args.scope or ("all" if other else "prior")
+    if args.command == "recall":
+        if scope == "all" and not other:
+            raise ValueError("Full-session recall requires a different explicit --session-id")
+        if scope == "prior" and not args.turn_id:
+            raise ValueError("Prior-window recall requires --turn-id")
+    parts = resolve_transcript(args.transcript, requested or current, linked=bool(other))
+    return SessionTarget(parts, scope, other)
+
+
+def codex_home() -> Path:
+    return Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser().resolve()
+
+
+def resolve_transcript(transcript: str | None, session_id: str | None, *,
+                       linked: bool) -> tuple[RolloutPart, ...]:
     if transcript:
         path = Path(transcript).expanduser().resolve()
         if not path.is_file():
             raise ValueError(f"Transcript does not exist: {path}")
-        return path
+        return (RolloutPart(path),)
 
-    resolved_session_id = session_id or os.environ.get("CODEX_THREAD_ID")
-    if not resolved_session_id:
+    if not session_id:
         raise ValueError("Provide --transcript or --session-id, or set CODEX_THREAD_ID")
-    codex_home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser()
+    if not THREAD_ID.fullmatch(session_id):
+        raise ValueError("Expected a Codex thread UUID")
+    home = codex_home()
     matches: list[Path] = []
     for directory_name in ("sessions", "archived_sessions"):
-        directory = codex_home / directory_name
+        directory = home / directory_name
         if directory.is_dir():
-            matches.extend(directory.rglob(f"*-{resolved_session_id}.jsonl"))
+            matches.extend(p for p in directory.rglob(f"*-{session_id}*.jsonl*")
+                           if (linked or p.suffix == ".jsonl") and matches_rollout(p, session_id) and p.is_file())
     unique_matches = sorted({path.resolve() for path in matches})
+    if linked and unique_matches:
+        return linked_parts(unique_matches, session_id, home)
     if len(unique_matches) != 1:
         raise ValueError(
-            f"Expected one transcript for session {resolved_session_id}, found {len(unique_matches)}"
+            f"Expected one transcript for session {session_id}, found {len(unique_matches)}"
         )
-    return unique_matches[0]
+    return (RolloutPart(unique_matches[0]),)
 
 
 def filter_records(
@@ -1728,6 +1930,7 @@ def base_metadata(command: str, loaded: LoadedSession) -> dict[str, Any]:
     ]
     return {
         "command": command,
+        **({"thread_id": loaded.target_thread_id} if loaded.target_thread_id else {}),
         "safe_records": len(loaded.records),
         "scope": "all" if loaded.history_end is None else "prior",
         "history_before_line": loaded.history_end,
@@ -1942,16 +2145,19 @@ def native_projection(item: dict[str, Any], preview: int) -> dict[str, Any] | No
     return entry
 
 
-def native_recall(path: Path, boundary: Boundary, turn: str, preview: int) -> list[dict[str, Any]]:
-    home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser().resolve()
+def native_recall(target: SessionTarget, boundary: Boundary, turn: str, preview: int) -> list[dict[str, Any]]:
+    home = codex_home()
+    path = target.parts[-1].path
     thread = boundary.thread_id
-    if (not thread or thread != os.environ.get("CODEX_THREAD_ID")
-            or not path.name.endswith(f"-{thread}.jsonl")
-            or not any(path.is_relative_to(home / d) for d in ("sessions", "archived_sessions"))):
+    expected = target.other_thread or os.environ.get("CODEX_THREAD_ID", "").strip().lower()
+    if not thread or thread != expected or not local_rollout(path, thread, home):
         raise NativeUnavailable("no_matching_local_thread")
-    if turn != boundary.turn_id and turn not in boundary.completed:
-        raise NativeUnavailable("unconfirmed_prior_turn")
-    markers = boundary.in_turn if turn == boundary.turn_id else 0
+    markers = 0
+    if target.scope == "prior":
+        if turn != boundary.turn_id and turn not in boundary.completed:
+            raise NativeUnavailable("unconfirmed_prior_turn")
+        if turn == boundary.turn_id:
+            markers = boundary.in_turn
     items = read_turn(home, thread, turn, markers)
     visible = []
     for item in items:
@@ -1968,26 +2174,37 @@ def native_recall(path: Path, boundary: Boundary, turn: str, preview: int) -> li
     return visible
 
 
-def command_recall(args: argparse.Namespace, path: Path) -> None:
-    """Use the stable native projection for navigation, with the same historical cutoff on fallback."""
-    boundary = prior_boundary(path, navigation=True)
-    payload = base_metadata("recall", LoadedSession([], [], [], boundary.line))
+def command_recall(args: argparse.Namespace, target: SessionTarget) -> None:
+    """Pin both readers to the same thread, turn and optional exclusive cutoff."""
+    if target.scope == "all" and args.reader == "jsonl" and args.turn_id:
+        # The caller pinned a turn and needs neither an inferred ID nor a cutoff.
+        boundary = Boundary(0)
+    else:
+        boundary = prior_boundary(target, navigation=True)
+    cutoff = boundary.line if target.scope == "prior" else None
+    turn = args.turn_id or boundary.latest_turn_id
+    loaded = LoadedSession([], [], [], cutoff, target.other_thread)
     reader = "jsonl"
     fallback = None
     entries: list[dict[str, Any]] = []
-    if boundary.line and args.reader != "jsonl":
+    if cutoff != 0 and turn and args.reader != "jsonl":
         try:
-            entries = native_recall(path, boundary, args.turn_id, args.preview_chars)
+            entries = native_recall(target, boundary, turn, args.preview_chars)
             reader = "codex"
         except NativeUnavailable as error:
             fallback = str(error)
         except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
             fallback = "transport_unavailable"
-    if reader == "jsonl" and boundary.line:
-        loaded = load_session(path, history_end=boundary.line)
-        payload = base_metadata("recall", loaded)
+    if reader == "jsonl" and cutoff != 0:
+        loaded = load_session(target, history_end=cutoff, recall_turn=turn)
+        if not turn:
+            # Some older rollouts carry turn IDs only on individual records.
+            turn = next((r.turn_id for r in reversed(loaded.records)
+                         if r.turn_id and r.kind != "compaction"), "")
+    payload = base_metadata("recall", loaded)
+    if reader == "jsonl" and turn and cutoff != 0:
         _, suppressed = build_action_components(loaded.records)
-        records = [r for r in loaded.records if r.turn_id == args.turn_id and r.kind != "compaction"]
+        records = [r for r in loaded.records if r.turn_id == turn and r.kind != "compaction"]
         payload.update(query_filter_metadata(records, suppressed))
         entries = [record_projection(r, args.preview_chars) for r in records if r.line not in suppressed]
     if fallback:
@@ -1997,7 +2214,7 @@ def command_recall(args: argparse.Namespace, path: Path) -> None:
         payload["tool_bodies_included"] = False
     end = max(0, len(entries) - args.skip)
     start = max(0, end - args.limit)
-    payload.update(reader=reader, turn_id=redact_text(args.turn_id), history_completeness="unknown",
+    payload.update(reader=reader, turn_id=redact_text(turn), history_completeness="unknown",
                    safe_records=len(entries), skip=args.skip, returned=end - start, has_more=start > 0,
                    needs_refinement=payload["input_incomplete"], items=entries[start:end])
     emit_bounded(payload, "items", preserve_newest=True)
@@ -2461,12 +2678,19 @@ def output_control_help() -> str:
     return "\n".join(rows)
 
 
+def add_session_arguments(parser: argparse.ArgumentParser) -> None:
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--transcript", help="Local transcript path from the compact hook")
+    source.add_argument("--session-id", metavar="ID_OR_LINK",
+                        help="One requested Codex UUID or codex://threads/<UUID> link")
+    parser.add_argument("--scope", choices=("prior", "all"),
+                        help="Defaults to prior, or all for a different explicitly named thread. "
+                             "Without CODEX_THREAD_ID use --scope all for a manual lookup. "
+                             "Prior is empty without a compaction.")
+
+
 def add_common_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--scope", choices=("prior", "all"), default="prior",
-                        help="Prior windows only by default. With no compaction, prior is empty. "
-                             "Use all only for an explicit full-session inspection.")
-    parser.add_argument("--transcript")
-    parser.add_argument("--session-id")
+    add_session_arguments(parser)
     parser.add_argument("--before-line", type=int)
     parser.add_argument("--after-line", type=int)
     parser.add_argument("--turn-id")
@@ -2486,10 +2710,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    recall = subparsers.add_parser("recall", help="Read a prior turn via stable Codex pages, falling back to JSONL")
-    recall.add_argument("--transcript")
-    recall.add_argument("--session-id")
-    recall.add_argument("--turn-id", required=True)
+    recall = subparsers.add_parser("recall", help="Read a turn via stable Codex pages, falling back to JSONL")
+    add_session_arguments(recall)
+    recall.add_argument("--turn-id", help="Required for prior windows. Defaults to the latest turn "
+                        "for a named other thread. Only other threads support --scope all here.")
     recall.add_argument("--reader", choices=("auto", "jsonl"), default="auto")
     recall.add_argument("--skip", type=capped_int(0, sys.maxsize), default=0,
                         help="Skip this many newer entries from the same reader and turn")
@@ -2564,17 +2788,17 @@ def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
     try:
-        transcript = resolve_transcript(args.transcript, args.session_id)
+        target = resolve_target(args)
         if args.command == "recall":
-            command_recall(args, transcript)
+            command_recall(args, target)
             return 0
-        end = prior_boundary(transcript).line if args.scope == "prior" else None
+        end = prior_boundary(target).line if target.scope == "prior" else None
         if args.command == "outline":
-            loaded = load_outline(transcript, history_end=end)
+            loaded = load_outline(target, history_end=end)
         elif args.command == "show" and wants_fragment(args) and len(args.line) == 1:
-            loaded = load_session(transcript, history_end=end, result_line=args.line[0])
+            loaded = load_session(target, history_end=end, result_line=args.line[0])
         else:
-            loaded = load_session(transcript, history_end=end)
+            loaded = load_session(target, history_end=end)
         if args.command == "show" and not (
             args.line or args.call_id or args.handle or args.turn_id
         ):

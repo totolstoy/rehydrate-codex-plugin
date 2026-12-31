@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### 0.5.1
+
+- Look up one other thread on explicit request by UUID or `codex://threads/<UUID>` link. All five
+  commands can include its latest window, even without a compaction. Check the local rollout
+  identity before reading and report the selected thread ID.
+- Use stable Codex pages for the latest or a specified turn in that thread. Keep the same target
+  and scope on JSONL fallback. Retain local search, tool results and explicit `--reader jsonl`.
+- Follow verified `history_base` links across paginated rollouts, including older `.jsonl.zst`
+  files. Use the enclosing turn ID for replies and tool outputs that have their own invocation IDs.
+  Skip processing other turns' result bodies when reading a selected turn.
+- Keep implicit invocation disabled and the compact-only `SessionStart` hook unchanged. Automatic
+  recovery and failure checks remain limited to earlier windows of the active thread.
+
 ## 0.5.0 - 2026-12-20
 
 - Restrict automatic recovery to earlier windows, including failure checks. Expose the exclusive

@@ -1,6 +1,6 @@
 interface:
   display_name: "Rehydrate Session"
-  short_description: "Recover context with bounded evidence queries"
+  short_description: "Recover context or query a specified Codex thread"
   default_prompt: "Use $rehydrate:rehydrate to understand the current task, then query older evidence only when needed."
 policy:
   allow_implicit_invocation: false

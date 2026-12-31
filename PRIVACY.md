@@ -8,15 +8,23 @@ inactive before compaction unless the user explicitly invokes `$rehydrate:rehydr
 hook injects the complete skill after each compaction so its policy remains available throughout the
 new context window.
 
-The local Python 3.10+ helper has no third-party dependencies. It creates no index, notes, or
-transcript copy. Its own JSONL queries perform no network access. The skill resolves the installed
+The local Python 3.10+ helper uses no third-party Python packages. It streams compressed segments
+with Python's `compression.zstd` or the local `zstd` command. It creates no index, notes or
+transcript copy. Its JSONL queries perform no network access. The skill resolves the installed
 helper through the Codex plugin listing. `outline` avoids building the action graph.
 
 ## Data used
 
-In 0.5.0 automatic evidence reads exclude the current window. A structural scan identifies the
+Automatic evidence reads exclude the current window. A structural scan identifies the
 latest compaction, turn lifecycle and session identity. Without a boundary, automatic queries return
 no records. An explicit full-session inspection can use `--scope all` on the JSONL commands.
+
+In 0.5.1 you can explicitly ask `$rehydrate:rehydrate` to inspect a different thread by UUID or
+`codex://threads/<UUID>` link. Only the selected thread is in scope for that lookup, including its
+latest window and work before any compaction. The helper checks the local rollout's identity
+and includes the selected thread ID in its response. Selected excerpts enter the active chat and
+can come from another project. Rehydrate does not automatically search other threads, follow
+links in their content or save a lookup target for later recovery.
 
 `recall` can start the local Codex App Server over stdio. It requests turn metadata and selected
 historical items with the stable list APIs. The adapter projects visible messages, commands, exit
@@ -82,7 +90,8 @@ excluded record types are not intentionally loaded into working context.
 
 ## Purpose
 
-This information is used only to recover the relevant task chronology, preserve changes to the
+This information is used to answer explicit thread lookups, recover the relevant task chronology,
+preserve changes to the
 user's goal across multiple turns, verify observable assistant actions, and prevent later requests
 from being misunderstood or prior work from being repeated, contradicted, or incorrectly reported
 as complete.

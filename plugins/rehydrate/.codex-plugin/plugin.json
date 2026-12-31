@@ -1,7 +1,7 @@
 {
   "name": "rehydrate",
-  "version": "0.5.0",
-  "description": "Lets Codex recover and recheck session-wide continuity during execution.",
+  "version": "0.5.1",
+  "description": "Recover prior context after compaction or explicitly look up a Codex thread by ID or link.",
   "author": {
     "name": "totolstoy",
     "url": "https://github.com/totolstoy"
@@ -18,21 +18,22 @@
   "skills": "./skills/",
   "interface": {
     "displayName": "Rehydrate",
-    "shortDescription": "Recover and recheck context during active work.",
-    "longDescription": "Rehydrate uses a bounded structural history index and stable Codex pages to recover prior windows. It can restore missing tool output and look for proven methods before the first retry or workaround. Local JSONL remains available for exact evidence.",
+    "shortDescription": "Recover prior context or look up a specified thread.",
+    "longDescription": "Rehydrate uses a bounded structural history index and stable Codex pages to recover prior windows. Ask for another thread by ID or link to include its latest work, even without compaction. Restore missing tool output and find proven methods before the first retry or workaround. Local JSONL remains available for exact evidence.",
     "developerName": "totolstoy",
     "category": "Productivity",
     "websiteURL": "https://github.com/totolstoy/rehydrate-codex-plugin",
     "privacyPolicyURL": "https://github.com/totolstoy/rehydrate-codex-plugin/blob/main/PRIVACY.md",
     "capabilities": [
       "Session-wide goal continuity",
+      "Explicit thread lookup by ID or link",
       "Bounded structural history queries",
       "Execution-time evidence checks",
       "Failure-aware retry recovery"
     ],
     "defaultPrompt": [
       "Use $rehydrate:rehydrate to understand the current task, then query older evidence only when needed.",
-      "Recover the session details needed to continue without repeating or contradicting prior work."
+      "Use $rehydrate:rehydrate to look up the latest verified outcome in the Codex thread I specify by ID or link."
     ]
   }
 }

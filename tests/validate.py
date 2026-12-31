@@ -29,7 +29,7 @@ manifest = load_json(PLUGIN / ".codex-plugin" / "plugin.json")
 assert manifest["name"] == "rehydrate"
 assert re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", manifest["version"])
 release_version = manifest["version"].split("+", 1)[0]
-assert release_version == "0.5.0"
+assert release_version == "0.5.1"
 assert manifest["license"] == "MIT"
 assert manifest["skills"] == "./skills/"
 assert manifest["repository"].startswith("https://github.com/")
@@ -122,6 +122,11 @@ for phrase in (
     "thread/turns/list",
     "thread/items/list",
     "recall --turn-id",
+    "only when the user explicitly asks to inspect another thread",
+    "codex://threads/<uuid>",
+    "recall --session-id id_or_link",
+    "all windows are eligible",
+    "return to the active thread for automatic recovery and all failure checks",
     "--successful --term operation --term target",
     "--before-text",
     "--occurrence",
@@ -232,6 +237,7 @@ for phrase in (
     assert phrase in query_text, f"Query helper missing contract: {phrase}"
 native = (PLUGIN / "scripts" / "codex_history.py").read_text(encoding="utf-8")
 assert '"experimentalApi": False' in native
+assert f'"version": "{release_version}"' in native
 assert '"thread/turns/list"' in native and '"thread/items/list"' in native
 assert '"thread/resume"' not in native and '"turn/start"' not in native
 assert "requests." not in query_text
@@ -307,8 +313,10 @@ for script in ("rehydrate-on-compact.sh", "rehydrate-on-compact.ps1"):
     assert "posttooluse" not in script_text.lower()
     assert "post-tool-checkpoint" not in script_text.lower()
     for policy in ("search --index-only", "--results-only", "no old decision is remembered",
-                   "Never query the current window", "--successful", "--before-text", "recall --turn-id", "truncated=false", "native tools are unavailable"):
-        assert policy in script_text, f"Missing 0.5.0 fallback policy in {script}: {policy}"
+                   "Never query the current window", "--successful", "--before-text", "recall --turn-id",
+                   "truncated=false", "native tools are unavailable", "recall --session-id ID_OR_LINK",
+                   "Keep automatic recovery and failure checks in the active thread"):
+        assert policy in script_text, f"Missing fallback policy in {script}: {policy}"
 
 assert "${PLUGIN_ROOT:-}" in (PLUGIN / "scripts" / "rehydrate-on-compact.sh").read_text(encoding="utf-8")
 assert "$env:PLUGIN_ROOT" in (PLUGIN / "scripts" / "rehydrate-on-compact.ps1").read_text(encoding="utf-8")
@@ -391,14 +399,18 @@ readme = (ROOT / "README.md").read_text(encoding="utf-8")
 readme_search = re.sub(r"\s+", " ", readme)
 changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
 assert f"rehydrate-codex-plugin-{release_version}" in readme
-assert f"## {release_version} -" in changelog
+pending_release = f"### {release_version}\n" in changelog.split("## Unreleased\n", 1)[-1].split("\n## ", 1)[0]
+assert pending_release or f"## {release_version} -" in changelog
 assert "## Unreleased" in changelog
 assert "native compacted summary and retained recent turns" in changelog
 assert "most recent meaningful segment is relevant but insufficient" in changelog
 assert "lightweight structural scan" in changelog
 assert "continue to terminal status" in changelog
 for phrase in (
-    f"The current release is [Rehydrate `{release_version}`]({manifest['repository']}/releases/tag/v{release_version}).",
+    (f"This branch targets `{release_version}`." if pending_release else
+     f"The current release is [Rehydrate `{release_version}`]({manifest['repository']}/releases/tag/v{release_version})."),
+    "recall --session-id ID_OR_LINK",
+    "codex://threads/<UUID>",
     "final meaningful pre-compaction work segment",
     "latest genuine user message before the compaction boundary",
     "native compacted summary and retained recent turns",

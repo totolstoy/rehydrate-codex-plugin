@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -38,10 +39,19 @@ class CompactHookTests(unittest.TestCase):
         self.assertTrue(output.endswith(payload + "\n</rehydrate-trigger>\n"))
         return output, len(result.stdout) - len(encoded)
 
+    def test_automatic_activation_only_matches_compact(self):
+        hooks = json.loads((PLUGIN / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"]
+        self.assertEqual(list(hooks), ["SessionStart"])
+        self.assertEqual(len(hooks["SessionStart"]), 1)
+        matcher = re.compile(hooks["SessionStart"][0]["matcher"])
+        for source in ("startup", "resume", "clear", "compact", "precompact", "compact-other"):
+            self.assertEqual(bool(matcher.search(source)), source == "compact")
+
     def test_full_skill_reserves_metadata_space(self):
         output, instruction_bytes = self.run_hook("{}")
         self.assertIn(self.skill, output)
         self.assertIn("already loaded", output)
+        self.assertIn("recall --session-id ID_OR_LINK", output)
         self.assertLessEqual(instruction_bytes, self.budget_bytes - METADATA_RESERVE_BYTES)
 
     def test_long_and_unicode_metadata_remain_complete(self):
@@ -79,6 +89,7 @@ class CompactHookTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             output, instruction_bytes = self.run_hook("{}", Path(temp_dir))
         self.assertIn("<skill-load-fallback>", output)
+        self.assertIn("recall --session-id ID_OR_LINK", output)
         self.assertNotIn("already loaded", output)
         self.assertLessEqual(instruction_bytes, self.budget_bytes - METADATA_RESERVE_BYTES)
 

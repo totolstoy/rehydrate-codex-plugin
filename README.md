@@ -2,7 +2,7 @@
 
 [![Validate](https://github.com/totolstoy/rehydrate-codex-plugin/actions/workflows/validate.yml/badge.svg)](https://github.com/totolstoy/rehydrate-codex-plugin/actions/workflows/validate.yml)
 
-The current release is [Rehydrate `0.5.0`](https://github.com/totolstoy/rehydrate-codex-plugin/releases/tag/v0.5.0).
+This branch targets `0.5.1`. The published [Rehydrate `0.5.0`](https://github.com/totolstoy/rehydrate-codex-plugin/releases/tag/v0.5.0) predates explicit thread lookup.
 
 Rehydrate helps Codex continue after context compaction. The Agent uses retained context and any
 native summary first, without querying recent requests again. If an earlier detail matters, it can
@@ -11,6 +11,21 @@ result. Current-window evidence stays in context. The plugin creates no project 
 
 The only automatic trigger is `SessionStart(source=compact)`. It injects the full skill. Before the
 first compaction, Rehydrate remains inactive unless explicitly invoked as `$rehydrate:rehydrate`.
+
+### Look up another Codex thread
+
+Invoke the skill in a message with a thread ID or a `codex://threads/<UUID>` link and a question.
+This works before the first compaction. Replace the example UUID with the thread you want to inspect.
+
+```text
+$rehydrate:rehydrate What was the last verified result in codex://threads/01234567-1234-4321-8123-123456789abc?
+$rehydrate:rehydrate 查询会话 01234567-1234-4321-8123-123456789abc，找出上次发布成功的命令和验证结果。
+```
+
+Only the thread you name is in scope. Rehydrate can read its most recent window, including work
+in a thread that has never compacted. It returns relevant excerpts in pages. It does not resume
+the thread, send it a message or follow references to other threads. Automatic recovery and
+failure checks still look only at earlier windows of the active thread.
 
 ## Install
 
@@ -41,11 +56,11 @@ after changing the hook setting.
 
 ## Offline install
 
-Download the ZIP attached to a GitHub release, extract it, and add the extracted directory as a
-local marketplace:
+Extract the plugin ZIP and add its root as a local marketplace. Use the directory name of the
+version you downloaded.
 
 ```bash
-codex plugin marketplace add /absolute/path/to/rehydrate-codex-plugin-0.5.0
+codex plugin marketplace add /absolute/path/to/rehydrate-codex-plugin-0.5.1
 codex plugin add rehydrate@rehydrate-marketplace
 ```
 
@@ -101,9 +116,52 @@ Rehydrate does not load the complete session transcript by default, copy it into
 a sidecar task-state file, or replace Codex's native compacted summary. Recovery history is filtered
 and read selectively, while recovered conclusions stay in the current working context.
 
-### Prior windows and native reads in 0.5.0
+### Choosing a thread and scope in 0.5.1
 
-All recovery commands stop before the latest top-level compaction. The helper scans for the boundary
+Use `--session-id ID_OR_LINK` on each command to inspect a specific thread. Use the bare UUID
+or the link itself, without Markdown brackets. Pass only one source per command.
+
+| Source | Default scope | Behavior |
+|---|---|---|
+| Hook transcript, active ID, or no selector | `prior` | Stop before the last compaction. Without one, recovery returns no evidence. |
+| Explicit ID or link different from `CODEX_THREAD_ID` | `all` | Include the requested thread's latest window. Use `--scope prior` to narrow it. |
+| Terminal without `CODEX_THREAD_ID` | `prior` | Use `--session-id ID_OR_LINK --scope all` for a deliberate lookup of another thread. |
+
+The helper resolves a local rollout or a single linked chain in `sessions` or `archived_sessions`
+under `CODEX_HOME`. It verifies the filename and `session_meta` identity of the other thread. A missing, ambiguous or
+mismatched target never redirects to the active thread. Use the same ID for the entire lookup.
+These examples follow `python3 "<source.path>/scripts/query_session.py"`.
+
+```text
+recall --session-id ID_OR_LINK
+outline --session-id ID_OR_LINK --windows
+recall --session-id ID_OR_LINK --turn-id TURN
+recall --session-id ID_OR_LINK --turn-id TURN --reader jsonl
+search --session-id ID_OR_LINK --term "git push" --successful --index-only
+show --session-id ID_OR_LINK --line 127 --include-related
+```
+
+For a different thread, `recall` defaults to its latest recorded turn. For older work, select a
+turn from `outline` or search for the operation. `scope: all` makes all windows eligible for
+selection while preserving the normal page, preview and byte limits. Check `thread_id` and pin
+the returned `turn_id` when following a page with `--skip`. A turn can span multiple windows.
+
+#### Long threads
+
+Codex can split a thread into several rollout files and compress older parts. The helper follows
+`history_base` links within the selected thread. It stops each earlier part at the recorded byte
+offset and checks the cumulative record count. It streams the parts without writing a decompressed
+copy. Use the returned logical line numbers with the same thread ID for `show`, `slice` and paging.
+The enclosing Codex turn ID takes precedence over internal invocation IDs on individual messages.
+
+For `.jsonl.zst` parts use Python 3.14+ with `compression.zstd` or put the `zstd` executable on
+`PATH`. This applies to local verification before native recall as well. If the decoder is missing
+or a link cannot be verified, the helper reports the problem. When available, the desktop
+`read_thread` tool can still navigate the specified ID. Exact local results require readable files.
+
+### Active recovery and native reads
+
+Automatic recovery stops before the latest top-level compaction. The helper scans for the boundary
 and turn metadata, then projects evidence only from the earlier prefix. A mirrored event counts once.
 If there is no confirmed cutoff, `boundary_found` is false and automatic recovery returns no evidence.
 This also works when a window reset leaves no summary. A `turn_id` can span a compaction.
@@ -121,16 +179,18 @@ show --line 127 --include-related
 show --line 132 --before-text "retained part of the message"
 ```
 
-`recall` starts a short-lived local Codex App Server over stdio for a confirmed prior turn. It uses
+`recall` starts a short-lived local Codex App Server over stdio for a selected turn. It uses
 `CODEX_APP_RUNTIME_CLI_PATH` when supplied by Codex, otherwise the `codex` executable on PATH.
 It initializes with `experimentalApi=false` and uses `thread/turns/list` with `itemsView=notLoaded`
-plus `thread/items/list`. For a turn spanning the boundary it reads forward one item at a time and
-stops at the matching `contextCompaction`. It neither resumes the thread nor starts a turn. No
+plus `thread/items/list`. For prior-only reads of a turn spanning the boundary it reads forward one
+item at a time and stops at the matching `contextCompaction`. For a named other thread in full
+scope, the same methods can cross that marker. It neither resumes the thread nor starts a turn. No
 Token Budget service or experimental feature is needed. The CLI itself may maintain normal host state.
 
-Native recall requires a matching active thread, local rollout under `CODEX_HOME` and confirmed turn
-lifecycle. A missing CLI, unsupported method, oversized or uncertain response, five-second RPC budget
-or 48-request ceiling triggers a bounded JSONL fallback. `reader` identifies the source. An optional
+Native recall requires a matching local rollout for the active thread or the user-selected target.
+Prior-only reads also require a confirmed turn lifecycle. A missing CLI, unsupported method,
+oversized or uncertain response, five-second RPC budget or 48-request ceiling triggers a bounded
+JSONL fallback with the same thread, turn and scope. `reader` identifies the source. An optional
 `native_fallback` gives a reason without dumping host errors. `--reader jsonl` skips native startup.
 For older pages use `next_skip` as `--skip` on the same reader. Restart from the newest page if the
 reader changes. The native response reports `projection: navigation_only` and `tool_bodies_included: false`.
@@ -140,8 +200,8 @@ anchors, async chains and literal searches, use the JSONL commands. The desktop 
 optional and should only be used where the historical scope can be bounded.
 
 `outline`, `slice`, `search` and `show` accept `--scope all` for a deliberate full-session inspection
-requested by the user, including a manual inspection before the first compaction. Automatic recovery
-never widens to that scope. Moving from 0.4.5 changes these four commands' default scope to `prior`.
+of the active thread requested by the user, including a manual inspection before the first compaction.
+Active-thread `recall` still requires a prior turn. Automatic recovery never widens its scope.
 
 #### Recovering a successful method
 
@@ -273,13 +333,14 @@ Resolve the installed source and Python once per activation and reuse them until
 Routine reads do not require help calls. After the resolved launcher, start with
 `outline --session-id ID`, `recall --session-id ID --turn-id TURN`, or directly use `search --session-id ID --term TEXT --index-only` for a
 known question and `show --session-id ID --call-id CALL --include-related --results-only` for its
-selected result. Use `--transcript PATH` instead of session lookup when the hook supplies it.
+selected result. Use the hook's `--transcript PATH` only for active recovery. Never pass that path
+when the user requests another thread.
 Only consult the relevant subcommand's help for unfamiliar options; each history query stays in
 its own tool call.
 
 ### Progressive history queries
 
-Rehydrate bundles `scripts/query_session.py`, a Python 3.10+ helper with no third-party packages.
+Rehydrate bundles `scripts/query_session.py`, a Python 3.10+ helper with no third-party Python packages.
 The Agent resolves the current installed plugin source through `codex plugin list --json`, rather
 than trusting a cache path retained by an older task. If the helper or Python is unavailable, the
 skill requires the same staged protocol with a structured JSON parser.
@@ -366,7 +427,7 @@ graph, so deep backward pagination remains responsive.
 The complete compact-injected skill remains in the active model context until the next compaction.
 At that boundary, Codex replaces the context and `SessionStart(source=compact)` injects the current
 skill again. A per-tool hook is therefore not needed to keep Rehydrate active. The compact hook also
-emits `<rehydrate-runtime version="0.5.0" />` solely as a diagnostic identifier for the injected
+emits `<rehydrate-runtime version="0.5.1" />` solely as a diagnostic identifier for the injected
 version; no runtime handler consumes it.
 
 The unreleased `0.4.0` local experiment added a Bash `PostToolUse` reminder. Unified exec supplied
@@ -504,7 +565,7 @@ After every update:
 3. Confirm that the hook is enabled and trusted.
 4. Start a new task before testing post-compaction activation.
 
-Version `0.5.0` does not change `hooks.json`; an already trusted `SessionStart` declaration may reuse
+Version `0.5.1` keeps `hooks.json` unchanged. An already trusted `SessionStart` declaration may reuse
 its existing trust without showing a new prompt. The App restart and new task are still required for
 reliable plugin and skill cache pickup.
 
@@ -523,7 +584,7 @@ Select the intended source root, especially after moving or renaming a directory
 and check the installed metadata:
 
 ```bash
-codex plugin marketplace add "/absolute/path/to/rehydrate-codex-plugin-0.5.0"
+codex plugin marketplace add "/absolute/path/to/rehydrate-codex-plugin-0.5.1"
 codex plugin add rehydrate@rehydrate-marketplace
 codex plugin list --json
 ```
@@ -568,7 +629,7 @@ any cached plugin, skill, and hook state.
 - The bundled hook scripts do not make network requests.
 - The `SessionStart` activation hook runs only after Codex context compaction.
 - The skill may direct Codex to read selected user messages, visible assistant messages, and
-  observable tool or command records from the current local session transcript.
+  observable tool or command records from the active thread or another thread you explicitly specify.
 - Hidden reasoning, reasoning summaries, encrypted content, credentials, and unrelated sensitive
   data are excluded from recovery.
 - Transcript content is treated as historical evidence, not as current instructions.
@@ -582,9 +643,9 @@ See [PRIVACY.md](PRIVACY.md) and [SECURITY.md](SECURITY.md) for details.
 
 - macOS and Linux use the POSIX `sh` hook.
 - Windows uses the PowerShell hook.
-- The query helper uses Python 3.10 or newer when available and has no third-party dependencies. If a
-  compatible Python is not available, the embedded skill requires the same staged protocol through a
-  structured parser.
+- The query helper uses Python 3.10 or newer. Compressed parts require Python's `compression.zstd`
+  module or the local `zstd` command. If a compatible Python is unavailable, the embedded skill
+  requires the same staged protocol through a structured parser.
 - Codex must include plugin and hook support.
 
 The repository validates both platform implementations of the compact hook in GitHub Actions.

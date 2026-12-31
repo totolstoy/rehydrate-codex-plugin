@@ -125,7 +125,7 @@ class LocalServer:
 
 
 def read_turn(home: Path, thread: str, turn: str, boundary_count: int) -> list[dict[str, Any]]:
-    """Return only a proven historical turn or the prefix of a split turn.
+    """Return a selected turn, stopping at the requested marker for prior-only recovery.
 
     Only turn metadata is requested across the thread. In a split turn the first
     page beyond the marker belongs to the current window, so stop at the marker
@@ -133,7 +133,7 @@ def read_turn(home: Path, thread: str, turn: str, boundary_count: int) -> list[d
     """
     server = LocalServer(home)
     try:
-        server.request("initialize", clientInfo={"name": "rehydrate", "version": "0.5.0"},
+        server.request("initialize", clientInfo={"name": "rehydrate", "version": "0.5.1"},
                        capabilities={"experimentalApi": False})
         server.send({"method": "initialized", "params": {}})
         turns = server.pages("thread/turns/list", threadId=thread, itemsView="notLoaded",

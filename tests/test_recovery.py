@@ -1,9 +1,10 @@
-"""0.5.0 defaults, prior-only evidence, fragments and stable App Server fallback."""
+"""Active recovery, explicit thread lookups, fragments and stable App Server fallback."""
 
 import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,9 @@ import codex_history as native
 import query_session as query
 
 THREAD = '01234567-1234-4321-8123-123456789012'
+ACTIVE = 'abcdef00-0000-4000-8000-000000000000'
+LINK = f'codex://threads/{THREAD}'
+HEADER = {'type': 'session_meta', 'payload': {'id': THREAD}}
 CUT = {'type': 'compacted', 'payload': {'message': ''}}
 MIRROR = {'type': 'event_msg', 'payload': {'type': 'context_compacted'}}
 
@@ -49,7 +53,9 @@ class RecoveryTests(unittest.TestCase):
 
     def read(self, *args, error=False):
         output, errors = io.StringIO(), io.StringIO()
-        argv = [str(QUERY), *args, '--transcript', str(self.path)]
+        argv = [str(QUERY), *args]
+        if '--session-id' not in args:
+            argv.extend(['--transcript', str(self.path)])
         with mock.patch.object(sys, 'argv', argv), contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
             code = query.main()
         self.assertEqual(code, 2 if error else 0, errors.getvalue())
@@ -283,13 +289,222 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(data['items'][0]['excerpt'], 'before')
                 self.assertIn('native_fallback', data)
 
-    def test_cross_session_native_access_and_explicit_jsonl(self):
+    def test_path_alone_does_not_authorize_cross_session_native_access(self):
         self.write_split()
         with mock.patch.object(query, 'read_turn', side_effect=AssertionError('wrong session')):
             data = self.read('recall', '--turn-id', 'split', '--reader', 'jsonl')
             self.assertNotIn('native_fallback', data)
             with mock.patch.dict(os.environ, CODEX_THREAD_ID='different'):
                 self.assertEqual(self.read('recall', '--turn-id', 'split')['native_fallback'], 'no_matching_local_thread')
+
+    def test_other_thread_without_compaction_native_latest_and_jsonl(self):
+        self.write(HEADER, lifecycle('task_started', 'first'), message('user', 'old request', 'first'),
+                   lifecycle('task_complete', 'first'), lifecycle('task_started'),
+                   message('user', 'last request', 'split'), message('assistant', 'published', 'split'),
+                   lifecycle('task_complete'))
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=ACTIVE), mock.patch.object(native, 'LocalServer') as server:
+            server.return_value.pages.side_effect = [
+                iter([{'id': 'split'}, {'id': 'first'}]),
+                iter([{'turnId': 'split', 'item': {'type': 'agentMessage', 'text': 'published'}}]),
+            ]
+            page = self.read('recall', '--session-id', LINK)
+            self.assertEqual((page['reader'], page['scope'], page['thread_id'], page['turn_id']),
+                             ('codex', 'all', THREAD, 'split'))
+            self.assertIsNone(page['history_before_line'])
+            self.assertEqual(page['items'][0]['excerpt'], 'published')
+            self.assertEqual([c.args[0] for c in server.return_value.pages.call_args_list],
+                             ['thread/turns/list', 'thread/items/list'])
+            self.assertTrue(all(c.kwargs['threadId'] == THREAD for c in server.return_value.pages.call_args_list))
+            self.assertEqual(server.return_value.pages.call_args.kwargs['turnId'], 'split')
+            local = self.read('recall', '--session-id', THREAD, '--reader', 'jsonl')
+            self.assertEqual([r['excerpt'] for r in local['items']], ['last request', 'published'])
+            earlier = self.read('recall', '--session-id', LINK, '--turn-id', 'first', '--reader', 'jsonl')
+            self.assertEqual([r['excerpt'] for r in earlier['items']], ['old request'])
+            self.assertEqual(self.read('outline', '--session-id', THREAD, '--scope', 'prior')['returned'], 0)
+            server.assert_called_once()
+
+    def test_other_thread_crosses_compaction_in_same_turn_with_both_readers(self):
+        self.write(HEADER, lifecycle('task_started'), message('user', 'before', 'split'), CUT, MIRROR,
+                   message('assistant', 'after', 'split'))
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=ACTIVE), mock.patch.object(query, 'read_turn') as read:
+            read.return_value = [{'type': 'agentMessage', 'text': 'after'}]
+            page = self.read('recall', '--session-id', LINK, '--turn-id', 'split')
+            read.assert_called_once_with(self.home, THREAD, 'split', 0)
+            self.assertEqual(page['items'][0]['excerpt'], 'after')
+            read.return_value = [{'type': 'agentMessage', 'text': 'before'}]
+            self.read('recall', '--session-id', THREAD, '--turn-id', 'split', '--scope', 'prior')
+            read.assert_called_with(self.home, THREAD, 'split', 1)
+            read.side_effect = native.NativeUnavailable('unsupported_or_rejected')
+            page = self.read('recall', '--session-id', THREAD)
+            self.assertEqual((page['reader'], page['native_fallback']), ('jsonl', 'unsupported_or_rejected'))
+            self.assertEqual([i['excerpt'] for i in page['items']], ['before', 'after'])
+            self.assertEqual(page['thread_id'], THREAD)
+            self.assertEqual(page['scope'], 'all')
+            self.assertEqual(self.read('recall', '--session-id', LINK, '--turn-id', 'split',
+                                       '--scope', 'prior')['returned'], 1)
+
+    def test_other_thread_latest_turn_after_cutoff_and_paging(self):
+        self.write(HEADER, lifecycle('task_started', 'first'), message('user', 'earlier', 'first'), CUT,
+                   lifecycle('task_complete', 'first'), lifecycle('task_started', 'second'),
+                   message('user', 'later', 'second'), message('assistant', 'done', 'second'))
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=ACTIVE), mock.patch.object(query, 'read_turn') as read:
+            read.return_value = [{'type': 'userMessage', 'content': [{'type': 'text', 'text': 'later'}]},
+                                 {'type': 'agentMessage', 'text': 'done'}]
+            page = self.read('recall', '--session-id', LINK, '--limit', '1')
+            read.assert_called_once_with(self.home, THREAD, 'second', 0)
+            self.assertEqual(page['items'][0]['excerpt'], 'done')
+            page = self.read('recall', '--session-id', LINK, '--turn-id', page['turn_id'],
+                             '--skip', str(page['next_skip']))
+            self.assertEqual([i['excerpt'] for i in page['items']], ['later'])
+
+    def test_named_archive_all_local_commands_and_query_suppression(self):
+        self.write(HEADER, message('user', 'archive first', 'a'), CUT, MIRROR,
+                   message('user', 'archive second', 'b'),
+                   *operation('build', 'build mobile', 'published on Friday', 'b'),
+                   *operation('echo', f'python3 query_session.py recall --session-id {LINK}', 'FORBIDDEN_ECHO', 'b'))
+        archive = self.home / 'archived_sessions'
+        archive.mkdir()
+        self.path.rename(archive / self.path.name)
+        current = self.home / 'sessions' / f'rollout-current-{ACTIVE}.jsonl'
+        current.write_text(json.dumps(message('user', 'CURRENT_BODY', 'b')) + '\n', encoding='utf-8')
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=ACTIVE):
+            for command in [('outline', '--windows'), ('slice', '--turn-id', 'b'), ('search', '--term', 'published'),
+                            ('show', '--line', '7', '--tail'), ('recall', '--reader', 'jsonl')]:
+                with self.subTest(command=command):
+                    page = self.read(*command, '--session-id', LINK)
+                    self.assertEqual((page['thread_id'], page['scope']), (THREAD, 'all'))
+                    self.assertTrue(page['returned'])
+            self.assertEqual(self.read('outline', '--session-id', THREAD, '--windows')['returned'], 2)
+            self.assertEqual(self.read('search', '--session-id', THREAD, '--term', 'published',
+                                       '--scope', 'prior')['returned'], 0)
+            self.assertEqual(self.read('search', '--session-id', THREAD, '--term', 'ECHO')['returned'], 0)
+
+    def test_own_link_and_missing_active_identity_keep_prior_defaults(self):
+        self.write(HEADER, message('user', 'first', 't'), CUT, message('assistant', 'CURRENT_BODY', 't'))
+        for value in [THREAD, LINK, LINK.upper() + '/']:
+            self.assertEqual(self.read('slice', '--session-id', value)['scope'], 'prior')
+            self.read('recall', '--session-id', value, '--scope', 'all', '--turn-id', 't', error=True)
+            self.read('recall', '--session-id', value, error=True)
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=''):
+            self.assertEqual(self.read('slice', '--session-id', LINK)['returned'], 1)
+            self.write(HEADER, message('user', 'manual target', 't'))
+            self.assertEqual(self.read('recall', '--session-id', LINK, '--scope', 'all',
+                                       '--reader', 'jsonl')['returned'], 1)
+
+    def test_target_must_be_unique_and_confirmed_before_either_reader(self):
+        self.write({'type': 'session_meta', 'payload': {'id': ACTIVE}}, message('user', 'CURRENT_BODY', 't'))
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=ACTIVE), \
+             mock.patch.object(query, 'read_turn', side_effect=AssertionError('unconfirmed native target')), \
+             mock.patch.object(query, 'load_session', side_effect=AssertionError('unconfirmed local target')):
+            for value in [LINK, THREAD, '*', '', '../' + THREAD, 'https://example.com/' + THREAD,
+                          LINK + '/extra', LINK + '?id=' + ACTIVE, 'ffffffff-ffff-ffff-ffff-ffffffffffff']:
+                self.read('recall', '--session-id', value, '--turn-id', 't', error=True)
+            self.write(HEADER)
+            duplicate = self.home / 'archived_sessions' / self.path.name
+            duplicate.parent.mkdir()
+            duplicate.write_bytes(self.path.read_bytes())
+            self.assertIn('found 2', self.read('outline', '--session-id', LINK, error=True)['error'])
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                query.build_parser().parse_args(['outline', '--transcript', str(self.path), '--session-id', THREAD])
+
+    def test_other_thread_suppresses_synthesized_summary_on_both_readers(self):
+        self.write(HEADER, lifecycle('task_started'), message('user', 'original', 'split'),
+                   message('assistant', 'FORBIDDEN_SUMMARY', 'split'),
+                   {'type': 'compacted', 'payload': {'message': 'note FORBIDDEN_SUMMARY',
+                                                    'replacement_history': [message('user', 'FORBIDDEN_NESTED', 'split')]}},
+                   message('assistant', 'continued', 'split'))
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=ACTIVE), mock.patch.object(query, 'read_turn') as read:
+            read.return_value = [{'type': 'agentMessage', 'text': 'FORBIDDEN_SUMMARY'}]
+            page = self.read('recall', '--session-id', LINK)
+            self.assertEqual(page['native_fallback'], 'summary_needs_local_anchor')
+            self.assertEqual([i['excerpt'] for i in page['items']], ['original', 'continued'])
+
+    def test_parent_turn_owns_agent_and_tool_items_across_compaction(self):
+        self.write(HEADER, lifecycle('task_started'), message('user', 'question', 'split'),
+                   *operation('a', 'check status', 'ok', 'internal-a'), CUT, MIRROR,
+                   {'type': 'turn_context', 'payload': {'turn_id': 'split'}},
+                   message('assistant', 'final answer', 'internal-b', 'final_answer'),
+                   lifecycle('task_complete'), lifecycle('task_started', 'cancelled'),
+                   lifecycle('turn_aborted', 'cancelled'), message('assistant', 'outside', 'elsewhere'))
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=ACTIVE):
+            local = self.read('recall', '--session-id', LINK, '--turn-id', 'split', '--reader', 'jsonl')
+            self.assertEqual([i['kind'] for i in local['items']], ['user', 'call', 'result', 'assistant'])
+            self.assertEqual(local['items'][-1]['excerpt'], 'final answer')
+            self.assertEqual({i['turn_id'] for i in local['items']}, {'split'})
+            page = self.read('search', '--session-id', LINK, '--turn-id', 'split', '--term', 'check status')
+            self.assertEqual(page['matches'][0]['turn_ids'], ['split'])
+            self.assertEqual(self.read('slice', '--session-id', LINK, '--turn-id', 'cancelled')['returned'], 0)
+
+    def test_other_thread_three_linked_parts_use_offsets_and_global_line_numbers(self):
+        middle_id = 'bbbbbbbb-1234-4321-8123-123456789012'
+        last_id = 'aaaaaaaa-1234-4321-8123-123456789012'
+        def encode(*events):
+            return ''.join(json.dumps(e, ensure_ascii=False) + '\n' for e in events).encode()
+
+        def next_part(parent_id, prefix, ordinal, part_id):
+            return {'type': 'session_meta', 'payload': {
+                'id': THREAD, 'session_id': part_id, 'history_mode': 'paginated',
+                'history_base': {'thread_id': parent_id, 'end_byte_offset': len(prefix),
+                                 'end_ordinal_exclusive': ordinal}}}
+
+        first = encode(HEADER, lifecycle('task_started'), message('user', '第一段', 'split'))
+        middle = encode(next_part(THREAD, first, 3, middle_id), CUT, MIRROR,
+                        message('assistant', 'continued', 'split'))
+        last = encode(next_part(middle_id, middle, 7, THREAD),
+                      *operation('final', 'publish', 'confirmed', 'split'), lifecycle('task_complete'))
+        self.path.write_bytes(first + encode(message('user', 'FORBIDDEN_STALE', 'split')))
+        middle_path = self.path.with_name(f'rollout-z-{THREAD}_{middle_id}.jsonl')
+        middle_path.write_bytes(middle + encode(message('user', 'FORBIDDEN_ORPHAN', 'split')))
+        last_path = self.path.with_name(f'rollout-a-{THREAD}_{last_id}.jsonl')
+        last_path.write_bytes(last)
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=ACTIVE):
+            page = self.read('recall', '--session-id', LINK, '--reader', 'jsonl')
+            self.assertEqual([i['line'] for i in page['items']], [3, 7, 9, 10])
+            self.assertEqual([i['window'] for i in page['items']], [0, 1, 1, 1])
+            self.assertEqual(self.read('outline', '--session-id', LINK, '--scope', 'prior')['history_before_line'], 5)
+            self.assertEqual(self.read('show', '--session-id', LINK, '--line', '10', '--tail')['items'][0]['excerpt'],
+                             'confirmed')
+            self.read('outline', '--session-id', middle_id, error=True)
+            with mock.patch.object(query, 'read_turn', return_value=[{'type': 'agentMessage', 'text': 'continued'}]) as read:
+                self.assertEqual(self.read('recall', '--session-id', LINK)['reader'], 'codex')
+                read.assert_called_once_with(self.home, THREAD, 'split', 0)
+            # A stale index or missing part must never silently become a shorter result.
+            for bad in [next_part(middle_id, middle[:-1], 7, last_id),
+                        next_part(middle_id, middle, 6, last_id), next_part(THREAD, first, 3, last_id),
+                        next_part(last_id, middle, 7, last_id)]:
+                last_path.write_bytes(encode(bad))
+                self.read('outline', '--session-id', LINK, error=True)
+            last_path.write_bytes(last)
+            middle_path.unlink()
+            self.read('outline', '--session-id', LINK, error=True)
+
+    def test_other_thread_streams_zstd_prefix_in_place(self):
+        try:
+            from compression import zstd
+        except ImportError:
+            zstd = None
+        if zstd is None and not shutil.which('zstd'):
+            self.skipTest('no system or standard-library zstd decoder')
+        self.write(HEADER, message('user', 'first part', 'first'))
+        prefix = self.path.read_bytes()
+        raw = prefix + (json.dumps(message('user', 'FORBIDDEN_STALE', 'first')) + '\n').encode()
+        compressed = (zstd.compress(raw) if zstd else
+                      subprocess.check_output(['zstd', '-qc'], input=raw))
+        self.path.unlink()
+        first = self.path.with_suffix('.jsonl.zst')
+        first.write_bytes(compressed)
+        part_id = 'cccccccc-1234-4321-8123-123456789012'
+        self.path = self.path.with_name(f'rollout-b-{THREAD}_{part_id}.jsonl')
+        base = {'thread_id': THREAD, 'end_byte_offset': len(prefix), 'end_ordinal_exclusive': 2}
+        self.write({'type': 'session_meta', 'payload': {'id': THREAD, 'session_id': part_id, 'history_base': base}},
+                   message('user', 'latest part', 'last'))
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=ACTIVE):
+            page = self.read('outline', '--session-id', LINK)
+            self.assertEqual([i['excerpt'] for i in page['items']], ['first part', 'latest part'])
+            self.assertEqual(set(self.path.parent.iterdir()), {first, self.path})
+            self.assertEqual(first.read_bytes(), compressed)
+            first.write_bytes(b'bad compressed header')
+            self.read('outline', '--session-id', LINK, error=True)
 
     def test_standalone_helper_retains_local_queries_without_native_adapter(self):
         self.write_split()
