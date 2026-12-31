@@ -2,7 +2,7 @@
 
 [![Validate](https://github.com/totolstoy/rehydrate-codex-plugin/actions/workflows/validate.yml/badge.svg)](https://github.com/totolstoy/rehydrate-codex-plugin/actions/workflows/validate.yml)
 
-This branch targets `0.5.1`. The published [Rehydrate `0.5.0`](https://github.com/totolstoy/rehydrate-codex-plugin/releases/tag/v0.5.0) predates explicit thread lookup.
+The current release is [Rehydrate `0.5.1`](https://github.com/totolstoy/rehydrate-codex-plugin/releases/tag/v0.5.1).
 
 Rehydrate helps Codex continue after context compaction. The Agent uses retained context and any
 native summary first, without querying recent requests again. If an earlier detail matters, it can

@@ -4,7 +4,7 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
-### 0.5.1
+## 0.5.1 - 2026-12-31
 
 - Look up one other thread on explicit request by UUID or `codex://threads/<UUID>` link. All five
   commands can include its latest window, even without a compaction. Check the local rollout
